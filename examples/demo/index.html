@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+<meta name="theme-color" content="#0d1112" />
+<meta name="robots" content="noindex" />
+<title>Workshop Atlas · SYNTHETIC demo</title>
+<link rel="icon" href="data:," />
+<link rel="stylesheet" href="./engine/src/ui/fonts.css" />
+<link rel="stylesheet" href="./engine/src/ui/style.css" />
+</head>
+<body>
+<script type="module">
+import { createAtlasApp } from "./engine/src/app/app.js";
+import adapter from "./adapter.js";
+createAtlasApp({ root: document.body, adapter });
+</script>
+</body>
+</html>

@@ -1,0 +1,30 @@
+{
+  "name": "atlas-engine",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Explorable radial atlases for understanding and acting on any data.",
+  "license": "GPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kvnloo/radial-atlas.git"
+  },
+  "exports": {
+    "./core/*": "./src/core/*.js",
+    "./render/*": "./src/render/*.js",
+    "./ui/*": "./src/ui/*.js",
+    "./app/*": "./src/app/*.js",
+    "./tools/*": "./tools/*"
+  },
+  "scripts": {
+    "test": "node --test --test-timeout=60000 test/*.test.mjs",
+    "e2e": "node test/e2e/demo.e2e.mjs && node test/e2e/briefing.e2e.mjs",
+    "demo": "node examples/demo/build.mjs && node tools/bundle.mjs examples/demo .demo-out && node tools/serve.mjs .demo-out 8800"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.1"
+  },
+  "bin": {
+    "atlas-bundle": "tools/bundle.mjs",
+    "atlas-serve": "tools/serve.mjs"
+  }
+}
