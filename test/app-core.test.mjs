@@ -94,6 +94,18 @@ test("hash state round-trips and rejects unknown ids", () => {
   assert.equal(bad.lens, undefined); assert.equal(bad.view, undefined); assert.equal(bad.sel, undefined); assert.equal(bad.gs.size, 0); assert.deepEqual(bad.picks, ["1"]);
   assert.equal(encode({ lens: "path", view: "library", browse: "groups", gs: new Map(), picks: new Set(), pins: new Set() }), "");
   assert.doesNotMatch(encode({ ...st, sel: "4" }, { selInPath: true }), /t=4/);
+  // Extended state: layout mode, cross-cutting facet, dissect set, project lens, library grid mode
+  const ext = { ...st, view: "library", layout: "tree", facet: "v:color", dissect: new Set(["1", "4"]), project: "p1", libMode: "grid" };
+  const eh = encode(ext);
+  assert.match(eh, /m=tree/); assert.match(eh, /fc=v%3Acolor/); assert.match(eh, /dx=1%2C4/); assert.match(eh, /pr=p1/); assert.match(eh, /lm=grid/);
+  const ed = decode("#" + eh, {
+    lenses: ["path", "size"], views: ["track", "library", "dissect"],
+    layouts: ["radial", "tree", "wall"], facet: (id) => id === "v:color", project: (id) => id === "p1",
+    item: (id) => ["1", "4"].includes(id), pin: (p) => p === "scored",
+  });
+  assert.equal(ed.layout, "tree"); assert.equal(ed.facet, "v:color"); assert.deepEqual(ed.dissect, ["1", "4"]); assert.equal(ed.project, "p1"); assert.equal(ed.libMode, "grid");
+  const badExt = decode("#m=cube&fc=nope&dx=1,999&pr=nope&lm=table", { layouts: ["radial", "tree"], facet: () => false, project: () => false, item: (id) => id === "1" });
+  assert.equal(badExt.layout, undefined); assert.equal(badExt.facet, undefined); assert.deepEqual(badExt.dissect, ["1"]); assert.equal(badExt.project, undefined); assert.equal(badExt.libMode, undefined);
 });
 
 test("browse groups, pages, recent and shuffle", () => {
