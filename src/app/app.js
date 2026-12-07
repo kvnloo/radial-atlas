@@ -8,11 +8,12 @@ import { shade } from "../core/color.js";
 import { search, prepHay, expander, DIM, attachVectors } from "../core/search.js";
 import { neighbours as nearest, tuneMatch } from "../core/similar.js";
 import { organise, lensStops, measure, leafOrder, validateAdapter, validateItems } from "../core/adapter.js";
+import { validateSurface } from "../core/surface.js";
 import { encode as encodeHash, decode as decodeHash } from "../core/hash.js";
 import * as browse from "../core/browse.js";
 import { slugIndex, readPath } from "../core/links.js";
 import { grid, track as beatTrack } from "../core/beats.js";
-import { haptic, pressable, pressRing, HOLD, SLOP, FORCE } from "../ui/gestures.js";
+import { haptic, pressable, pressRing, setSoundFeel, getSoundFeel, setHapticAudioGuard, stickySnap, HOLD, SLOP, FORCE } from "../ui/gestures.js";
 import { configure, online } from "../ui/config.js";
 import * as social from "../ui/social.js";
 import * as cast from "../ui/cast.js";
@@ -28,6 +29,9 @@ import { snapOnSelect, inAppSlug } from "../core/sheet.js";
 
 export async function createAtlasApp({ root = document.body, adapter: AD, base = null } = {}) {
   const bad = validateAdapter(AD); if (bad.length) throw new Error("adapter: " + bad.join("; "));
+  const surf = validateSurface(AD); if (surf.unknown.length) console.warn("[atlas-engine] unknown adapter keys:", surf.unknown);
+  const appAC = new AbortController(), appSig = { signal: appAC.signal }, appROs = [];
+  const observeRO = (cb, ...els) => { const ro = new ResizeObserver(cb); for (const el of els) if (el) ro.observe(el); appROs.push(ro); return ro; };
   if (!root.querySelector("#atlas")) root.insertAdjacentHTML("afterbegin", shellHTML(AD));
   if (AD.caps === false) document.documentElement.style.setProperty("--caps", "none");
   // adapter.media === false: a data set with nothing to play. No transport (play/pause, prev/next, scrub, radio,
@@ -45,6 +49,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   base ??= new URLSearchParams(location.search).get("data") ?? document.body.dataset.base ?? "./";
   const hayFn = AD.hay ?? ((x) => ({ title: x.name, author: x.sub, meta: x.path.map((p) => p[1]).join(" "), desc: x.text ?? "" }));
   const store = { get: (k, d) => { try { return JSON.parse(localStorage.getItem(`${NS}-${k}`)) ?? d; } catch { return d; } }, set: (k, v) => localStorage.setItem(`${NS}-${k}`, JSON.stringify(v)) };
+  setSoundFeel(!reduced && store.get("soundFeel", AD.soundFeel === true));
 
   // The active organisation decides an item's group (ring 1) and every colour on the page: the legend, the atlas
   // wedges, list headers, rows, card and player all read from these.
@@ -61,13 +66,17 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   const wide = () => geo.W >= 900;
 
   // VIEWS: every view this atlas can show; TABS: the ones with a tab, in order. track + similar need a selection.
-  const VIEWS = ALL_VIEWS.filter((v) => (v !== "portfolio" || AD.portfolio) && (v !== "ask" || AD.ask?.global)), TABS = tabsOf(AD);
+  const VIEWS = ALL_VIEWS.filter((v) => (v !== "portfolio" || AD.portfolio) && (v !== "ask" || AD.ask?.global) && (v !== "dissect" || AD.dissect)), TABS = tabsOf(AD);
   const needsSel = (v) => v === "track" || v === "similar";
   const HOME = VIEWS.includes(AD.home) && !needsSel(AD.home) ? AD.home : "library"; // the list view a fresh visit lands on
   // Chips, search and group holds filter the list you are looking at: the portfolio stays the portfolio.
   const toList = () => { if (state.view !== "portfolio" && state.view !== "library") state.view = HOME; };
   const MODES = [["groups", AD.browseGroups ?? LENSES[0].name], ...(AD.browse ?? []).map((M) => [M.id, M.name]), ["recent", "Recent"]];
-  const state = { view: HOME, queue: "library", lens: "path", q: "", gs: new Map(), pins: new Set(), picksOnly: false, sel: null, picks: new Set(store.get("picks", [])), radio: null, plist: null,
+  const LAYOUTS = Array.isArray(AD.layouts) && AD.layouts.length ? AD.layouts : ["radial"];
+  const DEF_LAYOUT = AD.defaultLayout ?? LAYOUTS[0];
+  const FACETS = AD.facets ?? [];
+  const state = { view: HOME, queue: "library", lens: "path", layout: DEF_LAYOUT, theme: store.get("theme", AD.defaultTheme ?? "dark"), facet: null, project: null, libMode: store.get("libMode", AD.defaultLibMode ?? "list"),
+    q: "", gs: new Map(), pins: new Set(), picksOnly: false, sel: null, picks: new Set(store.get("picks", [])), dissect: new Set(), radio: null, plist: null,
     browse: "groups", open: null, recent: store.get("recent", []), lanesOff: new Set(), mapFeel: null };
   const playedIds = new Set();
 
@@ -106,7 +115,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
       e.animate([{ transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`, transformOrigin: "0 0", ...(text ? { opacity: 0.35 } : {}) }, { transform: "none", transformOrigin: "0 0", opacity: 1 }], { duration: 380, easing: "cubic-bezier(.22, 1.18, .36, 1)" });
     });
   }
-  function sheetTo(name, v = 0) { const felt = sheet.dataset.snap === snapFor(name); setSnap(snapFor(name)); if (wide()) return; if (sh.target !== name && !felt) haptic("touch"); sh.target = name; sh.v = v; if (!sh.raf) sh.raf = requestAnimationFrame(sheetStep); atlasRefit(); }
+  function sheetTo(name, v = 0) { const felt = sheet.dataset.snap === snapFor(name); setSnap(snapFor(name)); if (wide()) return; if (sh.target !== name && !felt) haptic("touch"); sh.target = name; sh.v = v; if (!sh.raf) sh.raf = requestAnimationFrame(sheetStep); renderMetro(); atlasRefit(); }
   let shLast = 0;
   function sheetStep(now) {
     sh.raf = 0;
@@ -126,7 +135,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     const grabbed = (on) => sheet.classList.toggle("grabbed", on);
     const down = (e) => {
       const onRail = e.currentTarget === rail, onQ = !onRail && !!e.target.closest("#q");
-      if (wide() || sh.drag || (onRail ? e.target.closest("#sortmenu, #sortbtn") || sm.open : e.target.closest("button, .scrub, .filt") || (!onQ && e.target.closest("input")))) return;
+      if (wide() || sh.drag || (onRail ? e.target.closest("#sortmenu, #sortbtn, #facetmenu, #facetbtn") || sm.open || fmOpen : e.target.closest("button, .scrub, .filt") || (!onQ && e.target.closest("input")))) return;
       sh.drag = { x0: e.clientX, player: !!e.target.closest("#player"), y0: e.clientY, s0: sh.y, t: performance.now(), y: e.clientY, v: 0, moved: false, rail: onRail, q: onQ, pending: onRail || onQ };
       if (onRail || onQ) return;
       e.currentTarget.setPointerCapture(e.pointerId); cancelAnimationFrame(sh.raf); sh.raf = 0; grabbed(true);
@@ -143,10 +152,14 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
       }
       const now = performance.now(), dy = e.clientY - d.y0; if (Math.abs(dy) > 4) d.moved = true;
       d.v = ((e.clientY - d.y) / Math.max(1, now - d.t)) * 1000; d.y = e.clientY; d.t = now;
-      const S = snaps(); let y = d.s0 + dy; if (y < S.full) y = S.full - (S.full - y) * 0.25; if (y > S.peek) y = S.peek + (y - S.peek) * 0.25; // rubber band
+      const S = snaps(); let y = d.s0 + dy, wall = 0;
+      if (y < S.full) { wall = -1; y = S.full - (S.full - y) * 0.25; }
+      else if (y > S.peek) { wall = 1; y = S.peek + (y - S.peek) * 0.25; }
+      if (wall !== 0 && wall !== d.wall) haptic("boundary", { velocity: Math.min(1, Math.abs(d.v) / 1400) });
+      d.wall = wall;
       sh.y = y; setSheetY(y);
       const near = y > (S.peek + S.half) / 2 ? "peek" : y > (S.half + S.full) / 2 ? "half" : "full", snap = snapFor(near);
-      if (DENSITY[sheet.dataset.snap] !== DENSITY[snap]) { setSnap(snap); haptic("touch"); }
+      if (DENSITY[sheet.dataset.snap] !== DENSITY[snap]) { setSnap(snap); haptic("detent", { velocity: Math.min(1, Math.abs(d.v) / 1200) }); }
     };
     const up = (e) => {
       const d = sh.drag; sh.drag = null; if (!d) return;
@@ -167,8 +180,11 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   }
 
   // --- atlas --------------------------------------------------------------------------------------
+  let hoverNode = null;
   const A = createAtlas({
-    canvas, lite: cast.isTV, leafOrder: leafOrder(AD), title: AD.title, caps: AD.caps !== false, layoutOpts: AD.layout ?? {},
+    canvas, lite: cast.isTV, leafOrder: leafOrder(AD), title: AD.title, caps: AD.caps !== false, levels: AD.levels, layoutOpts: AD.layout ?? {}, layoutMode: state.layout,
+    leafImage: AD.leafImage ?? null, leafCard: AD.leafCard ?? null, drawIcon: AD.drawIcon ?? null, animatedItem: AD.animatedItem ?? null,
+    guardLabels: AD.guardLabels ?? false, keepEdgeTag: AD.keepEdgeTag ?? null,
     pose: AD.motion?.pose, tuftOf: AD.motion?.tuftOf, decay: AD.motion?.decay ?? (() => 5),
     ringed: (t) => t.src === "mine", big: (t) => state.picks.has(t.id), activity: AD.activity ?? null,
     region: () => {
@@ -176,39 +192,248 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
       if (wide()) return { x: 0, y: top, w: geo.left, h: geo.H - top };
       const bottom = Number.isFinite(sh.y) ? sh.y : snaps()[sh.target]; return { x: 0, y: top, w: geo.W, h: Math.max(140, bottom - top - geo.rail) };
     },
+    onHover: (n) => { hoverNode = n; syncCrossLinks(); },
+    onSecondaryTap: (n) => { if (AD.dissect && n?.level === 4) toggleDissect(n.id); },
     onHold: (phase, n, x, y) => {
       if (phase === "arm") return pressRing.arm(x, y, n?.level === 4 ? tone(n.t) : n ? colorOfNode(n) : null);
       if (phase === "cancel") return pressRing.hide();
       if (phase === "move") { pressRing.move(x, y); if (au && n?.level === 4 && n.t !== au.t) audition(n.t); return; }
       if (phase === "end") return au ? endAudition(n?.level === 4) : pressRing.hide();
-      // fire: an item auditions; a ring-1 group filters to itself; any other ring zooms to its wedge.
+      // fire: an item auditions (or previews); a ring-1 group filters to itself; any other ring zooms to its wedge.
       if (n?.level === 4) { haptic("press"); return audition(n.t); }
       pressRing.hide(); if (!n) return;
       haptic("keep");
       if (n.level === 1) { toggleGroup(n.top); toList(); like = null; const nm = grp(n.top)?.name ?? n.top; toast(groupOn(n.top) ? `Only ${nm} · hold again to undo` : `${nm} filter off`); return run({ fly: true }); }
-      A.focus(n.id); showNode(n);
+      A.focus(n.id); showNode(n); renderMetro();
     },
-    onDown: (n) => { if (n?.level === 4) warm(n.t); },
-    onDetent: () => haptic("detent"),
-    onGroup: () => haptic("touch"),
+    onDown: (n) => { if (n?.level === 4) { warm(n.t); AD.onContact?.(n.t); } },
+    onDetent: (d = 1) => haptic("detent", { pitch: 0.85 + d * 0.12 }),
+    onGroup: () => haptic("boundary"),
     onCamera: () => layerCam(),
     onLayer: (k) => { buzz(); toggleLane(k); },
     onTap: (n) => {
-      if (!n && state.mapFeel) { state.mapFeel = null; return lightGroup(); }
-      if (!n) { if (A.focusId !== "root") { const up = A.graph.byId.get(A.focusId)?.parent ?? A.graph.root; A.focus(up.id); showNode(up); } return; }
+      if (!n && state.mapFeel) { state.mapFeel = null; renderMetro(); return lightGroup(); }
+      if (!n) { if (A.focusId !== "root") { const up = A.graph.byId.get(A.focusId)?.parent ?? A.graph.root; A.focus(up.id); showNode(up); renderMetro(); } return; }
       buzz();
-      if (n.level === 4) return select(n.id, { play: true, fly: !A.inView(n.id, 56), view: "track" });
+      if (n.level === 4) return select(n.id, { play: MEDIA, fly: !A.inView(n.id, 56), view: "track" });
       // the map is the filter: a group's name lights that group in place; tap the lit one to go in
-      if (n.level === 1 && n.top && state.mapFeel !== n.top) { state.mapFeel = n.top; return lightGroup(); }
+      if (n.level === 1 && n.top && state.mapFeel !== n.top && state.layout === "radial") { state.mapFeel = n.top; renderMetro(n); return lightGroup(); }
       state.mapFeel = null;
       const to = n.id === A.focusId ? n.parent ?? A.graph.root : n;
-      A.focus(to.id); showNode(to);
+      A.focus(to.id); showNode(to); renderMetro(to);
     },
   });
   let lit = 0;
   function lightGroup() { buzz(); const ids = state.mapFeel ? A.graph.leaves.filter((n) => n.top === state.mapFeel).map((n) => n.id) : null; if (!result.ranked) A.setLit(ids); lit = ids?.length ?? 0; renderPlayer(); }
   kickMap = () => A.kick();
   const colorOfNode = (n) => grp(n.top)?.night ?? null;
+
+  // --- layouts, themes, facets, dissect, metro breadcrumb & lightbox ---------------------------------------
+  let fmOpen = false;
+  const CMD_MENU = !!AD.commandMenu;
+  const DEF_THEME = AD.defaultTheme === "light" ? "light" : "dark";
+  const LAYOUT_WORDS = { radial: "Radial", tree: "Tree", wall: "Wall" };
+  function setTheme(t) {
+    const next = t === "light" ? "light" : "dark";
+    state.theme = next; store.set("theme", next);
+    document.documentElement.dataset.theme = next;
+    A.setTheme(next);
+    const btn = $("#theme"); if (btn) { btn.setAttribute("aria-pressed", String(next === "light")); btn.textContent = next === "light" ? "☀" : "◐"; }
+    if (CMD_MENU) { renderChips(); if (sm.open && !sm.held) renderCommandMenu(); }
+  }
+  function setLayout(mode, save = true) {
+    if (!LAYOUTS.includes(mode)) return;
+    state.layout = mode;
+    A.setLayoutMode(mode, true);
+    document.querySelectorAll("#modes [data-layout]").forEach((b) => { const on = b.dataset.layout === mode; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
+    syncCrossLinks(); renderMetro();
+    if (CMD_MENU) { renderChips(); if (sm.open && !sm.held) renderCommandMenu(); }
+    if (save) { haptic("touch"); saveHash(); }
+  }
+  $("#modes")?.addEventListener("click", (e) => { const b = e.target.closest("[data-layout]"); if (b) setLayout(b.dataset.layout); });
+  $("#theme")?.addEventListener("click", () => { buzz(); setTheme(state.theme === "dark" ? "light" : "dark"); });
+
+  function setFacet(id, save = true) {
+    state.facet = id && FACETS.some((f) => f.id === id) ? id : null;
+    const f = FACETS.find((x) => x.id === state.facet);
+    const fn = $("#facetname"), fb = $("#facetbtn");
+    if (fn) fn.textContent = f ? f.name : (AD.facetLabel ?? "Filter");
+    if (fb) fb.classList.toggle("on", !!f);
+    closeFacet();
+    if (save) { buzz(); toList(); like = null; run({ fly: true }); }
+    if (CMD_MENU && sm.open && !sm.held) renderCommandMenu();
+  }
+  function openFacet() {
+    const menu = $("#facetmenu"); if (!menu) return;
+    fmOpen = true;
+    const byGrp = new Map();
+    for (const f of FACETS) { const k = f.group ?? "Groups"; (byGrp.get(k) ?? byGrp.set(k, []).get(k)).push(f); }
+    let html = `<button role="menuitem" data-facet="" class="${!state.facet ? "on" : ""}"><b>${esc(AD.facetLabel ?? "Filter")}</b><small>all ${all.length}</small></button>`;
+    for (const [g, list] of byGrp) {
+      html += `<div class="fm-h">${esc(g)}</div>` + list.map((f) => {
+        const cnt = all.reduce((n, t) => n + (f.test(t) ? 1 : 0), 0);
+        return `<button role="menuitem" data-facet="${esc(f.id)}" class="${state.facet === f.id ? "on" : ""}" style="--fc:${f.color ?? "var(--acc)"}">${f.color ? `<i></i>` : ""}<b>${esc(f.name)}</b><small>${cnt}</small></button>`;
+      }).join("");
+    }
+    menu.innerHTML = html; menu.hidden = false; void menu.offsetWidth; menu.classList.add("on"); $("#facetbtn")?.classList.add("open");
+  }
+  function closeFacet() {
+    const menu = $("#facetmenu"); if (!menu) return;
+    fmOpen = false; menu.classList.remove("on"); $("#facetbtn")?.classList.remove("open");
+    setTimeout(() => { if (!fmOpen) menu.hidden = true; }, 160);
+  }
+  $("#facetbtn")?.addEventListener("click", (e) => { e.stopPropagation(); buzz(); fmOpen ? closeFacet() : openFacet(); });
+  $("#facetmenu")?.addEventListener("click", (e) => { const b = e.target.closest("[data-facet]"); if (b) setFacet(b.dataset.facet || null); });
+  document.addEventListener("pointerdown", (e) => { if (fmOpen && !e.target.closest("#facetmenu, #facetbtn")) closeFacet(); }, { capture: true, signal: appAC.signal });
+
+  let projects = [];
+  function projectList() { return typeof AD.projects === "function" ? AD.projects(all) : (AD.projects ?? projects); }
+  function setProject(id, save = true) {
+    const list = projectList();
+    state.project = id && list.some((p) => p.id === id) ? id : null;
+    const P = list.find((p) => p.id === state.project);
+    if (save) {
+      buzz();
+      run({ fly: true }).then(() => {
+        if (P?.itemIds?.length) {
+          const keep = new Set(P.itemIds), near = new Set(P.greyIds ?? []);
+          A.setLit([...keep, ...near]);
+          A.flyToIds([...keep, ...near], 720);
+        }
+      });
+      if (P) toast(`${AD.menuLabels?.shipToast ?? "Scope"}: ${P.name}`);
+    }
+    if (CMD_MENU && sm.open && !sm.held) renderCommandMenu();
+  }
+
+  function syncCrossLinks() {
+    if (AD.dissect && state.dissect.size > 0) {
+      const items = [...state.dissect].map((id) => byId.get(id)).filter(Boolean);
+      const shared = AD.dissect.sharedNodes?.(items, A.graph) ?? [];
+      A.setDissect(state.dissect, shared);
+      A.setCrossLinks(AD.dissect.crossLinks?.(items, A.graph) ?? []);
+      return;
+    }
+    A.setDissect([], []);
+    const f = state.facet && FACETS.find((x) => x.id === state.facet);
+    if (f?.crossLinks) { A.setCrossLinks(f.crossLinks(A.graph, all)); return; }
+    const probe = hoverNode?.level === 4 ? hoverNode.t : (state.sel ? byId.get(state.sel) : null);
+    if (probe && AD.itemLinks) { A.setCrossLinks(AD.itemLinks(probe, A.graph)); return; }
+    A.setCrossLinks(null);
+  }
+  function toggleDissect(id) {
+    if (!AD.dissect || !byId.has(id)) return;
+    const on = !state.dissect.has(id);
+    if (on) { state.dissect.add(id); haptic("keep"); } else { state.dissect.delete(id); haptic("release"); }
+    syncCrossLinks(); renderChips(); renderViews(); renderPlayer();
+    if (state.view === "dissect" || state.view === "track" || state.view === "library") renderBody(false);
+    saveHash();
+    if (state.dissect.size >= 2) A.flyToIds([...state.dissect], 650);
+    toast(on ? `Added to Dissect (${state.dissect.size})` : `Removed from Dissect (${state.dissect.size})`);
+  }
+  function clearDissect() {
+    if (!state.dissect.size) return;
+    state.dissect.clear(); haptic("release"); syncCrossLinks(); renderChips(); renderViews(); renderPlayer(); renderBody(false); saveHash();
+  }
+  function setLibMode(m) {
+    state.libMode = m === "grid" ? "grid" : "list";
+    store.set("libMode", state.libMode);
+    if (state.view === "library") renderBody(false);
+    saveHash();
+  }
+
+  function renderMetro(node = null) {
+    const el = $("#metro"); if (!el || !AD.metroCard) return;
+    const n = node ?? (A.focusId && A.focusId !== "root" ? A.graph.byId.get(A.focusId) : state.sel ? A.graph.byId.get(state.sel) : null);
+    const hidePhone = !wide() && sh.target !== "peek";
+    if (!n || n.level === 0 || hidePhone) { el.hidden = true; return; }
+    const chain = []; for (let cur = n; cur && cur.level > 0; cur = cur.parent) chain.unshift(cur);
+    const top = chain[0], c = top ? (grp(top.top)?.night ?? "var(--acc)") : "var(--acc)";
+    const rows = AD.levels.map((lv, i) => {
+      const m = chain[i];
+      const ic = m && AD.iconSVG ? AD.iconSVG(m) : `<span>0${i + 1}</span>`;
+      let val = m ? esc(m.name) : "";
+      if (i === 3) {
+        if (m) val = `<em>${esc(m.name)}</em>`;
+        else if (chain[2]) val = `<em>${chain[2].children.length} ${noun(chain[2].children.length)}</em>`;
+        else if (chain[1]) { const cnt = chain[1].children.reduce((s, w) => s + w.children.length, 0); val = `<em>${cnt} ${noun(cnt)}</em>`; }
+        else if (chain[0]) { const cnt = A.graph.leaves.filter((l) => l.top === chain[0].top).length; val = `<em>${cnt} ${noun(cnt)}</em>`; }
+      }
+      if (!val) return "";
+      const thumb = i === 3 && m?.t && AD.thumbHTML ? `<span class="mt-th">${AD.thumbHTML(m.t)}</span>` : `<span class="mt-ic">${ic}</span>`;
+      return `<button type="button" class="mt-row lv${i + 1}${m?.id === n.id ? " on" : ""}" data-mgo="${esc(m?.id ?? "")}">${thumb}<span class="mt-t"><small>0${i + 1} ${esc(lv)}</small><b class="${i === 0 ? "sf" : i === 2 ? "mn" : ""}">${val}</b></span></button>`;
+    }).filter(Boolean).join("");
+    el.style.setProperty("--mc", c);
+    el.innerHTML = `<div class="mt-in">${rows}<button type="button" class="mt-x" data-mclear aria-label="Clear focus">×</button></div>`;
+    el.hidden = false;
+  }
+  $("#metro")?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-mclear]")) { buzz(); state.mapFeel = null; A.setLit(null); A.fitAll(650); showNode(null); renderMetro(A.graph.root); return; }
+    const b = e.target.closest("[data-mgo]"); if (!b || !b.dataset.mgo) return;
+    const target = A.graph.byId.get(b.dataset.mgo); if (!target) return;
+    buzz(); if (target.level === 4) select(target.id, { fly: true, view: "track" }); else { A.focus(target.id); showNode(target); renderMetro(target); }
+  });
+
+  // Fullscreen swipe lightbox (ported from Sound Atlas / Taste Atlas deck.js gestures)
+  const lbx = $("#lbx"); let lbxState = null;
+  function openLightbox(id = state.sel, customList = null) {
+    if (!lbx || !AD.lightbox) return;
+    const list = customList ?? (state.dissect.size > 1 && state.view === "dissect" ? [...state.dissect].map((x) => byId.get(x)).filter(Boolean) : result.hits.map((h) => h.t));
+    if (!list.length) return;
+    const idx = Math.max(0, list.findIndex((x) => x.id === id));
+    lbxState = { list, idx };
+    renderLightbox();
+    lbx.hidden = false; requestAnimationFrame(() => lbx.classList.add("on"));
+    haptic("touch");
+  }
+  function closeLightbox() {
+    if (!lbx || lbx.hidden) return;
+    lbx.classList.remove("on"); lbxState = null;
+    setTimeout(() => { if (!lbxState) { lbx.hidden = true; lbx.innerHTML = ""; } }, 220);
+  }
+  function stepLightbox(d) {
+    if (!lbxState) return;
+    const next = lbxState.idx + d;
+    if (next < 0 || next >= lbxState.list.length) { haptic("error"); return; }
+    lbxState.idx = next; haptic("touch"); renderLightbox();
+    const cur = lbxState.list[next];
+    if (cur && byId.has(cur.id)) select(cur.id, { fly: false, keepScroll: true });
+  }
+  function renderLightbox() {
+    if (!lbx || !lbxState) return;
+    const { list, idx } = lbxState, item = list[idx], c = tone(item);
+    const bodyHTML = typeof AD.lightbox === "function" ? AD.lightbox(item, { esc, tone, byId }) : "";
+    lbx.style.setProperty("--c", c);
+    lbx.innerHTML = `<div class="lbx-stage">
+      <div class="lbx-art">${bodyHTML}</div>
+      <button type="button" class="lbx-x" data-lbx-x aria-label="Close">×</button>
+      <button type="button" class="lbx-nav prev" data-lbx="-1" aria-label="Previous"${idx === 0 ? " disabled" : ""}>‹</button>
+      <button type="button" class="lbx-nav next" data-lbx="1" aria-label="Next"${idx === list.length - 1 ? " disabled" : ""}>›</button>
+      <div class="lbx-cap"><b>${String(idx + 1).padStart(2, "0")} / ${list.length}</b><span>${esc(item.name)}</span><small>${esc(item.path?.map((p) => p[1]).join(" → ") ?? item.sub ?? "")}</small>${AD.dissect ? `<button type="button" class="lbx-dx${state.dissect.has(item.id) ? " on" : ""}" data-lbx-dx="${esc(item.id)}">${state.dissect.has(item.id) ? "In Dissect ✓" : "+ Dissect"}</button>` : ""}</div>
+    </div>`;
+  }
+  if (lbx) {
+    let lx0 = null, ly0 = 0, ldrag = false;
+    lbx.addEventListener("pointerdown", (e) => { ldrag = false; if (!e.target.closest("button")) { lx0 = e.clientX; ly0 = e.clientY; } });
+    lbx.addEventListener("pointerup", (e) => {
+      if (lx0 == null) return;
+      const dx = e.clientX - lx0, dy = e.clientY - ly0; lx0 = null;
+      ldrag = Math.hypot(dx, dy) > 10;
+      if (Math.abs(dx) >= 40 && Math.abs(dx) >= 1.5 * Math.abs(dy)) stepLightbox(dx < 0 ? 1 : -1);
+    });
+    lbx.addEventListener("click", (e) => {
+      if (ldrag) { ldrag = false; return; }
+      const stepB = e.target.closest("[data-lbx]"); if (stepB) return stepLightbox(+stepB.dataset.lbx);
+      const dxB = e.target.closest("[data-lbx-dx]"); if (dxB) { toggleDissect(dxB.dataset.lbxDx); return renderLightbox(); }
+      if (e.target.closest("[data-lbx-x]") || e.target === lbx) closeLightbox();
+    });
+    addEventListener("keydown", (e) => {
+      if (!lbxState) return;
+      if (e.key === "Escape") { e.stopImmediatePropagation(); closeLightbox(); }
+      else if (e.key === "ArrowRight" || e.key === " ") { e.preventDefault(); e.stopImmediatePropagation(); stepLightbox(1); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); e.stopImmediatePropagation(); stepLightbox(-1); }
+    }, { capture: true, signal: appAC.signal });
+  }
 
   // --- layers: an item's lanes as rings around its dot at full zoom, with show / hide in its card ----------------
   // adapter.layers(item) -> [{ k, name, color, env: "0-9 digits over the media timeline", n? }] | null
@@ -233,16 +458,23 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   // Hold a dot or a row and it plays from its body while you hold; slide across the map to preview whatever dot is
   // under you. Let go on an item to keep it; slide off into empty space to cancel and go back.
   const aud2 = new Audio(); aud2.preload = "auto";
+  setHapticAudioGuard(() => !audio.paused || !aud2.paused);
   let au = null, pendingSeek = null;
   function audition(t) {
     if (!t || au?.t === t) return;
+    const prevGrp = au?.t ? grpOf(au.t) : null;
+    const prevAt = au?.at ?? 0;
     if (!au) { au = { resume: !audio.paused, t: null, raf: 0, ph: 1 }; audio.pause(); }
-    au.t = t; au.at = performance.now(); au.failed = null; heldGesture = true; haptic("touch");
+    const dt = prevAt ? Math.max(16, performance.now() - prevAt) : 200;
+    const vel = Math.min(1, 90 / dt);
+    au.t = t; au.at = performance.now(); au.failed = null; heldGesture = true;
+    const nextGrp = grpOf(t);
+    haptic(prevGrp && nextGrp !== prevGrp ? "boundary" : "micro", { velocity: vel });
     if (t.media?.audio) {
       aud2.src = mediaUrl(t);
       aud2.addEventListener("loadedmetadata", () => { if (au?.t !== t) return; const d = aud2.duration || t.media.dur || 60; aud2.currentTime = Math.max(0, Math.min(d * 0.2, d - 10)); aud2.play().catch(() => {}); }, { once: true });
     } else { aud2.pause(); aud2.removeAttribute("src"); }
-    pressRing.fire(tone(t)); A.focusId = t.id;
+    pressRing.fire(tone(t)); A.focusId = t.id; renderMetro(A.graph.byId.get(t.id));
     if (!au.raf) au.raf = requestAnimationFrame(feelBeat);
   }
   function feelBeat() {
@@ -250,7 +482,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (aud2.paused || reduced) return;
     const b = beatAt(aud2.currentTime, au.t); if (!b) return;
     pressRing.pulse(Math.exp(-b.ph * 5) * b.acc * (b.e ?? 1));
-    if (b.ph < au.ph && b.acc >= 0.6 && performance.now() - au.at > 250) haptic("beat");
+    if (b.ph < au.ph && b.acc >= 0.6 && performance.now() - au.at > 250) haptic(b.acc >= 0.9 ? "bar" : "beat");
     au.ph = b.ph;
   }
   function endAudition(keepIt) {
@@ -286,8 +518,11 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   const toggleGroup = (gid) => toggle(groupSet(), gid);
   function keepFn() {
     const on = [...state.gs].filter(([, v]) => v.size), pins = (AD.pins ?? []).filter((P) => state.pins.has(P.id));
-    if (!on.length && !pins.length) return null;
-    return (t) => on.every(([k, v]) => v.has(orgFor(k).of(t))) && pins.every((P) => P.test(t));
+    const fc = state.facet ? FACETS.find((x) => x.id === state.facet) : null;
+    const pr = state.project ? projectList().find((x) => x.id === state.project) : null;
+    const prSet = pr ? new Set([...(pr.itemIds ?? []), ...(pr.greyIds ?? [])]) : null;
+    if (!on.length && !pins.length && !fc && !prSet) return null;
+    return (t) => on.every(([k, v]) => v.has(orgFor(k).of(t))) && pins.every((P) => P.test(t)) && (!fc || fc.test(t)) && (!prSet || prSet.has(t.id));
   }
   const otherFilters = () => [...state.gs].reduce((n, [k, v]) => n + (k === state.lens ? 0 : v.size), 0);
   const sortBtn = $("#sortbtn"), sortMenu = $("#sortmenu");
@@ -310,12 +545,137 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (save) saveHash();
     if (changed) { atlasIds = ""; run({ fly: false, scroll: true }).then(() => (state.sel ? focusSel(700) : A.fitAll(700))); }
   }
-  const sm = { open: false, held: false, hot: null, t: 0, p0: 0, x: 0, y: 0, down: false };
+  const sm = { open: false, held: false, hot: null, panel: "root", t: 0, p0: 0, x: 0, y: 0, down: false };
+  const ML = { lenses: "Organize by", filter: "Filter", ship: "Projects", scope: "Scope & Motion", ...(AD.menuLabels ?? {}) };
+  function lensRowsHTML() {
+    return LENSES.map((L) => {
+      const s = esc(L.id === "path" ? L.legend ?? AD.levels.slice(0, 2).join(" · ").toLowerCase() : L.legend ?? ""), ink = lensInk(L.id);
+      return `<button role="menuitemradio" aria-checked="${L.id === state.lens}" data-lens="${L.id}" class="${L.id === state.lens ? "on" : ""}" style="--fill:${ink};--glow:${lensGlow(L.id)};--lens:${ink}"><i class="fill"></i><i class="bleed lensink" aria-hidden="true">${s}</i><b>${esc(L.name)}</b><small class="lensink">${s}</small></button>`;
+    }).join("");
+  }
+  function cmdSubHTML(panel) {
+    if (panel === "filter") {
+      const byGrp = new Map();
+      for (const f of FACETS) { const k = f.group ?? "Groups"; (byGrp.get(k) ?? byGrp.set(k, []).get(k)).push(f); }
+      let bodyHtml = `<button role="menuitemradio" aria-checked="${!state.facet}" class="sm-item${!state.facet ? " on" : ""}" data-cmd-facet=""><b>All</b><small>${all.length}</small></button>`;
+      for (const [g, list] of byGrp) {
+        bodyHtml += `<div class="sm-grp">${esc(g)}</div>` + list.map((f) => {
+          const cnt = all.reduce((n, t) => n + (f.test(t) ? 1 : 0), 0);
+          return `<button role="menuitemradio" aria-checked="${state.facet === f.id}" class="sm-item${state.facet === f.id ? " on" : ""}" data-cmd-facet="${esc(f.id)}" style="--fc:${f.color ?? "var(--acc)"}">${f.color ? `<i></i>` : ""}<b>${esc(f.name)}</b><small>${cnt}</small></button>`;
+        }).join("");
+      }
+      return { title: ML.filter, clear: state.facet ? "filter" : "", body: bodyHtml };
+    }
+    if (panel === "ship") {
+      const list = projectList();
+      let bodyHtml = `<button role="menuitemradio" aria-checked="${!state.project}" class="sm-item${!state.project ? " on" : ""}" data-cmd-project=""><b>All</b><small>${all.length}</small></button>`;
+      bodyHtml += list.map((p) => {
+        const cnt = p.itemIds?.length ?? 0;
+        return `<button role="menuitemradio" aria-checked="${state.project === p.id}" class="sm-item sm-proj${state.project === p.id ? " on" : ""}" data-cmd-project="${esc(p.id)}" style="--fc:${p.color ?? "var(--acc)"}">${p.color ? `<i></i>` : ""}<span class="sm-pt"><b>${esc(p.name)}</b>${p.repo || p.desc ? `<small>${esc(p.repo ?? p.desc)}</small>` : ""}</span><small>${cnt}</small></button>`;
+      }).join("");
+      return { title: ML.ship, clear: state.project ? "ship" : "", body: bodyHtml };
+    }
+    if (panel === "scope") {
+      const hasAny = state.picksOnly || state.pins.size || state.facet || state.project || state.layout !== DEF_LAYOUT || state.theme !== DEF_THEME || otherFilters() > 0;
+      const bodyHtml = `<button role="menuitemcheckbox" aria-checked="${state.picksOnly}" class="sm-item${state.picksOnly ? " on" : ""}" data-cmd-picks="1"><b>${esc(PICKS.label)} only</b><small>${state.picks.size}</small></button>` +
+        (AD.pins ?? []).map((P) => `<button role="menuitemcheckbox" aria-checked="${state.pins.has(P.id)}" class="sm-item${state.pins.has(P.id) ? " on" : ""}" data-cmd-pin="${esc(P.id)}"><b>${esc(P.label)}</b><small>${all.reduce((n, t) => n + (P.test(t) ? 1 : 0), 0)}</small></button>`).join("") +
+        `<div class="sm-grp">Canvas & Feel</div>` +
+        `<button role="menuitemcheckbox" aria-checked="${A.motion}" class="sm-item${A.motion ? " on" : ""}" data-cmd-motion="1"><b>Motion & live drift</b><small>${A.motion ? "On" : "Off"}</small></button>` +
+        `<button role="menuitemcheckbox" aria-checked="${getSoundFeel()}" class="sm-item${getSoundFeel() ? " on" : ""}" data-cmd-foley="1"><b>Acoustic micro-ticks</b><small>${getSoundFeel() ? "On" : "Off"}</small></button>` +
+        (hasAny ? `<button role="menuitem" class="sm-item sm-reset" data-cmd-reset="1"><b>Reset all filters & view</b><small>default</small></button>` : "");
+      return { title: ML.scope, clear: "", body: bodyHtml };
+    }
+    return { title: "", clear: "", body: "" };
+  }
+  function renderCommandMenu() {
+    const f = FACETS.find((x) => x.id === state.facet);
+    const prList = projectList(), pr = prList.find((x) => x.id === state.project);
+    const scopeActive = (state.picksOnly ? 1 : 0) + state.pins.size;
+    const scopeSum = [scopeActive ? `${scopeActive} on` : null, A.motion ? "Motion on" : "Motion off"].filter(Boolean).join(" · ");
+    const drills = [
+      FACETS.length ? `<button role="menuitem" class="sm-drill${f ? " active" : ""}" data-cmd-drill="filter"><b>${esc(ML.filter)}</b><span class="sm-val">${esc(f ? f.name : "All")}<em>›</em></span></button>` : "",
+      prList.length ? `<button role="menuitem" class="sm-drill${pr ? " active" : ""}" data-cmd-drill="ship"><b>${esc(ML.ship)}</b><span class="sm-val">${esc(pr ? pr.name : "All")}<em>›</em></span></button>` : "",
+      `<button role="menuitem" class="sm-drill${scopeActive ? " active" : ""}" data-cmd-drill="scope"><b>${esc(ML.scope)}</b><span class="sm-val">${esc(scopeSum)}<em>›</em></span></button>`,
+    ].filter(Boolean).join("");
+    const segView = LAYOUTS.length > 1
+      ? `<div class="sm-row"><span class="sm-rl">View</span><div class="sm-seg" role="group" aria-label="Canvas layout">${LAYOUTS.map((m) => `<button type="button" role="menuitemradio" aria-checked="${state.layout === m}" data-cmd-layout="${esc(m)}" class="${state.layout === m ? "on" : ""}">${esc(LAYOUT_WORDS[m] ?? m)}</button>`).join("")}</div></div>`
+      : "";
+    const segTheme = AD.themes !== false && AD.themes != null
+      ? `<div class="sm-row"><span class="sm-rl">Theme</span><div class="sm-seg" role="group" aria-label="Color theme"><button type="button" role="menuitemradio" aria-checked="${state.theme === "dark"}" data-cmd-theme="dark" class="${state.theme === "dark" ? "on" : ""}">Dark</button><button type="button" role="menuitemradio" aria-checked="${state.theme === "light"}" data-cmd-theme="light" class="${state.theme === "light" ? "on" : ""}">Paper</button></div></div>`
+      : "";
+    const sub = sm.panel !== "root" ? cmdSubHTML(sm.panel) : { title: "", clear: "", body: "" };
+    const existingSub = sortMenu.classList.contains("cmd") ? sortMenu.querySelector(".sm-sub") : null;
+    const existingRoot = sortMenu.classList.contains("cmd") ? sortMenu.querySelector(".sm-root") : null;
+    if (existingSub && existingRoot && sm.panel !== "root") {
+      existingRoot.setAttribute("aria-hidden", "true");
+      existingRoot.inert = true;
+      existingSub.setAttribute("aria-hidden", "false");
+      existingSub.inert = false;
+      existingSub.innerHTML = `<div class="sm-sub-body">${sub.body}</div>
+        <div class="sm-backbar">
+          <button type="button" class="sm-back" data-cmd-back="1">‹ Back · ${esc(sub.title)}</button>
+          ${sub.clear ? `<button type="button" class="sm-clr" data-cmd-clear="${esc(sub.clear)}">Clear</button>` : ""}
+        </div>`;
+      void sortMenu.offsetWidth;
+      sortMenu.classList.add("in-sub");
+      return;
+    }
+    if (existingSub && existingRoot && sm.panel === "root" && sortMenu.classList.contains("in-sub")) {
+      existingSub.setAttribute("aria-hidden", "true");
+      existingSub.inert = true;
+      existingRoot.setAttribute("aria-hidden", "false");
+      existingRoot.inert = false;
+      sortMenu.classList.remove("in-sub");
+      existingRoot.innerHTML = `<div class="sm-drills">${drills}</div>
+        ${segView || segTheme ? `<div class="sm-inline">${segView}${segTheme}</div>` : ""}
+        <div class="sm-sec">${esc(ML.lenses)}</div>
+        <div class="sm-lenses">${lensRowsHTML()}</div>`;
+      const onB = existingRoot.querySelector(".sm-lenses button.on");
+      if (onB) bloom(onB, true);
+      return;
+    }
+    sortMenu.classList.add("cmd");
+    sortMenu.classList.toggle("in-sub", sm.panel !== "root");
+    sortMenu.innerHTML = `<div class="sm-track">
+      <div class="sm-pane sm-root"${sm.panel !== "root" ? ' aria-hidden="true" inert' : ""}>
+        <div class="sm-drills">${drills}</div>
+        ${segView || segTheme ? `<div class="sm-inline">${segView}${segTheme}</div>` : ""}
+        <div class="sm-sec">${esc(ML.lenses)}</div>
+        <div class="sm-lenses">${lensRowsHTML()}</div>
+      </div>
+      <div class="sm-pane sm-sub"${sm.panel === "root" ? ' aria-hidden="true" inert' : ' aria-hidden="false"'}>
+        <div class="sm-sub-body">${sub.body}</div>
+        <div class="sm-backbar">
+          <button type="button" class="sm-back" data-cmd-back="1">‹ Back · ${esc(sub.title)}</button>
+          ${sub.clear ? `<button type="button" class="sm-clr" data-cmd-clear="${esc(sub.clear)}">Clear</button>` : ""}
+        </div>
+      </div>
+    </div>`;
+    const onB = sortMenu.querySelector(".sm-lenses button.on");
+    if (onB) bloom(onB, true);
+  }
+  function setMenuPanel(panel) {
+    const kbd = sortMenu.matches(":focus-within");
+    sm.panel = panel;
+    if (sm.open && !sm.held && CMD_MENU) {
+      renderCommandMenu();
+      if (kbd) sortMenu.querySelector(panel === "root" ? ".sm-root button" : ".sm-sub button")?.focus?.({ preventScroll: true });
+    }
+  }
   function openSort(held) {
-    sm.open = true; sm.held = held; sm.hot = null;
-    sortMenu.innerHTML = LENSES.map((L) => { const s = esc(L.id === "path" ? L.legend ?? AD.levels.slice(0, 2).join(" · ").toLowerCase() : L.legend ?? ""), ink = lensInk(L.id);
-      return `<button role="menuitem" data-lens="${L.id}" class="${L.id === state.lens ? "on" : ""}" style="--fill:${ink};--glow:${lensGlow(L.id)};--lens:${ink}"><i class="fill"></i><i class="bleed lensink" aria-hidden="true">${s}</i><b>${esc(L.name)}</b><small class="lensink">${s}</small></button>`; }).join("");
-    sortMenu.hidden = false; sortMenu.classList.remove("picking"); const onB = sortMenu.querySelector("button.on"); if (onB) bloom(onB, true); void sortMenu.offsetWidth; sortMenu.classList.add("on"); sortBtn.classList.add("open"); haptic(held ? "press" : "select");
+    const kbd = sortBtn.matches(":focus-visible");
+    sm.open = true; sm.held = held; sm.hot = null; sm.panel = "root";
+    if (CMD_MENU && !held) {
+      renderCommandMenu();
+    } else {
+      sortMenu.classList.remove("cmd", "in-sub");
+      sortMenu.innerHTML = lensRowsHTML();
+    }
+    sortMenu.hidden = false; sortMenu.classList.remove("picking");
+    const onB = sortMenu.querySelector("button[data-lens].on"); if (onB) bloom(onB, true);
+    void sortMenu.offsetWidth; sortMenu.classList.add("on"); sortBtn.classList.add("open"); sortBtn.setAttribute("aria-expanded", "true");
+    if (!held && kbd) sortMenu.querySelector(".sm-root button, [data-lens]")?.focus?.({ preventScroll: true });
+    haptic(held ? "press" : "select");
   }
   // The chosen sort's colour bleeds out of its coloured subtext and becomes the row's glass fill (transform only).
   function bloom(b, still = false) {
@@ -333,13 +693,20 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (b) { b.classList.add("hot"); if (!b.classList.contains("on")) bloom(b); haptic("detent"); }
   }
   const pickLens = (b, then) => setTimeout(() => { closeSort(); then(); }, 260);
-  function closeSort() { sm.open = false; sm.hot = null; sortMenu.classList.remove("on"); sortBtn.classList.remove("open"); setTimeout(() => { if (!sm.open) sortMenu.hidden = true; }, 180); }
+  function closeSort(restoreFocus = false) {
+    const inside = sortMenu.contains(document.activeElement);
+    sm.open = false; sm.hot = null; sm.panel = "root";
+    sortMenu.classList.remove("on", "in-sub"); sortBtn.classList.remove("open"); sortBtn.setAttribute("aria-expanded", "false");
+    if (restoreFocus || inside) sortBtn.focus?.({ preventScroll: true });
+    setTimeout(() => { if (!sm.open) sortMenu.hidden = true; }, 180);
+  }
   const hotAt = (x, y) => lightRow(document.elementFromPoint(x, y)?.closest?.("#sortmenu [data-lens]") ?? null);
   const AWAY = 24, outBy = (r, x, y) => Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
   const away = (x, y) => Math.min(outBy(sortMenu.getBoundingClientRect(), x, y), outBy(sortBtn.getBoundingClientRect(), x, y)) > AWAY;
   sortBtn.addEventListener("pointerdown", (e) => {
     if (e.button > 0) return; sm.down = true; sm.x = e.clientX; sm.y = e.clientY; sm.p0 = e.pressure; sm.fired = false;
-    sortBtn.setPointerCapture(e.pointerId); sortBtn.classList.add("arming");
+    try { sortBtn.setPointerCapture(e.pointerId); } catch {}
+    sortBtn.classList.add("arming");
     sm.a = setTimeout(() => sm.down && pressRing.arm(sm.x, sm.y), 110);
     sm.t = setTimeout(() => { sm.fired = true; pressRing.fire(); if (sm.open) closeSort(); openSort(true); }, HOLD);
   });
@@ -359,8 +726,34 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   sortBtn.addEventListener("pointerup", sortUp); sortBtn.addEventListener("pointercancel", sortUp);
   sortBtn.addEventListener("contextmenu", (e) => e.preventDefault());
   sortMenu.addEventListener("pointerdown", (e) => { const b = e.target.closest("[data-lens]"); if (b) lightRow(b); });
-  sortMenu.addEventListener("click", (e) => { const b = e.target.closest("[data-lens]"); if (!b) return; if (b !== sm.hot) lightRow(b); pickLens(b, () => { if (b.dataset.lens !== state.lens) { haptic("keep"); setLens(b.dataset.lens); } }); });
-  document.addEventListener("pointerdown", (e) => { if (sm.open && !e.target.closest("#sortmenu, #sortbtn")) closeSort(); }, true);
+  // Swipe right inside a sub-panel returns to root cleanly on touch screens.
+  { let sx0 = null, sy0 = 0;
+    sortMenu.addEventListener("touchstart", (e) => { if (sm.panel !== "root") { sx0 = e.touches[0].clientX; sy0 = e.touches[0].clientY; } else sx0 = null; }, { passive: true });
+    sortMenu.addEventListener("touchend", (e) => { if (sx0 === null) return; const dx = e.changedTouches[0].clientX - sx0, dy = e.changedTouches[0].clientY - sy0; sx0 = null; if (dx > 44 && dx > 1.5 * Math.abs(dy)) { haptic("drillOut"); setMenuPanel("root"); } }, { passive: true }); }
+  sortMenu.addEventListener("click", (e) => {
+    const drill = e.target.closest("[data-cmd-drill]"); if (drill) { haptic("drillIn"); setMenuPanel(drill.dataset.cmdDrill); return; }
+    if (e.target.closest("[data-cmd-back]")) { haptic("drillOut"); setMenuPanel("root"); return; }
+    const clr = e.target.closest("[data-cmd-clear]"); if (clr) { haptic("release"); if (clr.dataset.cmdClear === "filter") setFacet(null); if (clr.dataset.cmdClear === "ship") setProject(null); return; }
+    const lay = e.target.closest("[data-cmd-layout]"); if (lay) { setLayout(lay.dataset.cmdLayout); return; }
+    const thm = e.target.closest("[data-cmd-theme]"); if (thm) { haptic("detent"); setTheme(thm.dataset.cmdTheme); return; }
+    const fc = e.target.closest("[data-cmd-facet]"); if (fc) { haptic("keep"); setFacet(fc.dataset.cmdFacet || null); closeSort(); return; }
+    const pr = e.target.closest("[data-cmd-project]"); if (pr) { haptic("keep"); setProject(pr.dataset.cmdProject || null); closeSort(); return; }
+    if (e.target.closest("[data-cmd-picks]")) { buzz(); state.picksOnly = !state.picksOnly; toList(); like = null; run({ fly: true }); renderCommandMenu(); return; }
+    const pin = e.target.closest("[data-cmd-pin]"); if (pin) { buzz(); toggle(state.pins, pin.dataset.cmdPin); toList(); like = null; run({ fly: true }); renderCommandMenu(); return; }
+    if (e.target.closest("[data-cmd-motion]")) { $("#motion")?.click(); renderCommandMenu(); return; }
+    if (e.target.closest("[data-cmd-foley]")) { const v = !getSoundFeel(); setSoundFeel(v); store.set("soundFeel", v); haptic(v ? "drillIn" : "drillOut"); renderCommandMenu(); toast(v ? "Acoustic micro-ticks on" : "Acoustic micro-ticks off"); return; }
+    if (e.target.closest("[data-cmd-reset]")) {
+      buzz(); state.facet = null; state.project = null; state.picksOnly = false; state.pins.clear();
+      for (const [, v] of state.gs) v.clear();
+      if (state.layout !== DEF_LAYOUT) setLayout(DEF_LAYOUT, false);
+      if (state.theme !== DEF_THEME) setTheme(DEF_THEME);
+      like = null; run({ fly: true }); closeSort(); toast("Reset to default view"); return;
+    }
+    const b = e.target.closest("[data-lens]"); if (!b) return;
+    if (b !== sm.hot) lightRow(b);
+    pickLens(b, () => { if (b.dataset.lens !== state.lens) { haptic("keep"); setLens(b.dataset.lens); } });
+  });
+  document.addEventListener("pointerdown", (e) => { if (sm.open && !e.target.closest("#sortmenu, #sortbtn")) closeSort(); }, { capture: true, signal: appAC.signal });
 
   function renderChips() {
     restPulse();
@@ -369,11 +762,57 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     const other = otherFilters();
     chips.innerHTML = O.groups.filter((G) => n[G.id]).map((G) => `<button class="chip feel ${on.has(G.id) ? "on" : ""}" data-g="${esc(G.id)}" style="--c:${G.night}"><i></i>${esc(G.name)}<small>${n[G.id]}</small></button>`).join("") +
       (other ? `<button class="chip x" data-other="1" title="Filters set under other sorts">+${other}<span>×</span></button>` : "");
+    const prList = projectList();
+    if (CMD_MENU) {
+      // Ephemeral active-state pills only (T3): data filters always take priority over view/theme overrides.
+      const active = [];
+      if (state.facet) { const f = FACETS.find((x) => x.id === state.facet); if (f) active.push({ k: "facet", label: f.name }); }
+      if (state.project) { const p = prList.find((x) => x.id === state.project); if (p) active.push({ k: "project", label: p.name }); }
+      if (state.picksOnly) active.push({ k: "picks", label: `${PICKS.label} ${state.picks.size}` });
+      for (const P of AD.pins ?? []) if (state.pins.has(P.id)) active.push({ k: `pin:${P.id}`, label: P.label });
+      if (state.layout !== DEF_LAYOUT) active.push({ k: "layout", label: LAYOUT_WORDS[state.layout] ?? state.layout });
+      if (state.theme !== DEF_THEME) active.push({ k: "theme", label: state.theme === "light" ? "Paper" : "Dark" });
+      const dot = $("#sortdot"); if (dot) dot.hidden = active.length === 0;
+      const shown = active.slice(0, 2), hidden = active.slice(2);
+      const ephemHTML = shown.map((a) => `<button class="chip x ephem" data-ephem="${esc(a.k)}" title="Clear ${esc(a.label)}">${esc(a.label)}<span>×</span></button>`).join("") +
+        (hidden.length > 0 ? `<button class="chip x ephem" data-ephem="overflow" data-ephem-keys="${esc(hidden.map((a) => a.k).join(","))}" title="Clear ${esc(hidden.map((a) => a.label).join(", "))}">+${hidden.length}<span>×</span></button>` : "");
+      const dxHTML = AD.dissect && state.dissect.size ? `<button class="chip dxchip on" data-go-dissect="1" title="Open Dissect comparison">Dissect<small>${state.dissect.size}</small></button>` : "";
+      $("#pins").innerHTML = dxHTML + ephemHTML;
+      return;
+    }
     $("#pins").innerHTML = `<button class="chip ${state.picksOnly ? "on" : ""}" data-picks="1" aria-label="${esc(PICKS.title)}" title="${esc(PICKS.title)}">${esc(PICKS.label)}<small>${state.picks.size}</small></button>` +
+      (AD.dissect && state.dissect.size ? `<button class="chip dxchip on" data-go-dissect="1" title="Open Dissect comparison">Dissect<small>${state.dissect.size}</small></button>` : "") +
+      (prList.length ? `<select class="chip projsel${state.project ? " on" : ""}" data-projpick aria-label="Filter by project lens"><option value="">Project: all</option>${prList.map((p) => `<option value="${esc(p.id)}"${state.project === p.id ? " selected" : ""}>${esc(p.name)}</option>`).join("")}</select>` : "") +
       (AD.pins ?? []).map((P) => `<button class="chip ${state.pins.has(P.id) ? "on" : ""}" data-pin="${esc(P.id)}" title="${esc(P.title ?? P.label)}">${esc(P.label)}</button>`).join("");
   }
   const onChip = (e) => {
+    if (e.target.closest("[data-projpick]")) return;
     const b = e.target.closest(".chip"); if (!b) return; buzz();
+    if (b.dataset.goDissect) { setView("dissect"); if (!wide() && sh.target === "peek") sheetTo("half"); return; }
+    if (b.dataset.ephem) {
+      const k = b.dataset.ephem;
+      if (k === "layout") { setLayout(DEF_LAYOUT); return; }
+      if (k === "theme") { setTheme(DEF_THEME); return; }
+      if (k === "facet") { setFacet(null); return; }
+      if (k === "project") { setProject(null); return; }
+      if (k === "picks") { state.picksOnly = false; run({ fly: true }); return; }
+      if (k.startsWith("pin:")) { state.pins.delete(k.slice(4)); run({ fly: true }); return; }
+      if (k === "overflow") {
+        const keys = (b.dataset.ephemKeys ?? "").split(",").filter(Boolean);
+        let needRun = false;
+        for (const ok of keys) {
+          if (ok === "facet") { state.facet = null; syncFacetBtn(); needRun = true; }
+          else if (ok === "project") { state.project = null; needRun = true; }
+          else if (ok === "picks") { state.picksOnly = false; needRun = true; }
+          else if (ok.startsWith("pin:")) { state.pins.delete(ok.slice(4)); needRun = true; }
+          else if (ok === "layout" && state.layout !== DEF_LAYOUT) setLayout(DEF_LAYOUT, false);
+          else if (ok === "theme" && state.theme !== DEF_THEME) setTheme(DEF_THEME);
+        }
+        if (needRun) { like = null; run({ fly: true }); }
+        else renderChips();
+        return;
+      }
+    }
     toList();
     if (b.dataset.g) toggleGroup(b.dataset.g);
     if (b.dataset.other) { for (const [k, v] of state.gs) if (k !== state.lens) v.clear(); }
@@ -382,9 +821,10 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     like = null; run({ fly: true });
   };
   chips.addEventListener("click", onChip); $("#pins").addEventListener("click", onChip);
+  $("#pins").addEventListener("change", (e) => { const s = e.target.closest("[data-projpick]"); if (s) setProject(s.value || null); });
   // Hold (or press hard on) a filter chip: its items light up on the map, the light running out from the hub along
   // that group's arm. Letting go fades it; the hold never toggles the filter (pressable swallows the click).
-  pressable(chips, ".chip.feel", { color: (el) => el.style.getPropertyValue("--c"), onFire: (el) => A.setGlow(el.dataset.g), onEnd: () => A.setGlow(null) });
+  pressable(chips, ".chip.feel", { color: (el) => el.style.getPropertyValue("--c"), fireHaptic: "wave", onFire: (el) => A.setGlow(el.dataset.g), onEnd: () => A.setGlow(null) });
 
   // --- search -------------------------------------------------------------------------------------
   const expand = expander(AD.expansions ?? []);
@@ -410,8 +850,9 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     state.mapFeel = null; lit = 0;
     A.setLit(result.ranked ? result.hits.map((h) => h.t.id) : null);
     A.setFeatured(result.ranked ? result.hits.slice(0, 8).map((h) => h.t.id) : []);
-    renderChips(); renderViews(); renderBody(scroll); saveHash();
-    if (fly) { if (result.ranked) A.flyToIds(result.hits.slice(0, 40).map((h) => h.t.id)); else if (keepFn() || state.picksOnly) A.flyToIds(result.hits.slice(0, 400).map((h) => h.t.id)); else A.focus("root"); }
+    syncCrossLinks();
+    renderChips(); renderViews(); renderBody(scroll); renderMetro(); saveHash();
+    if (fly) { if (result.ranked) A.flyToIds(result.hits.slice(0, 40).map((h) => h.t.id)); else if (keepFn() || state.picksOnly) A.flyToIds(result.hits.slice(0, 400).map((h) => h.t.id)); else A.fitAll(650); }
   }
   q.addEventListener("input", () => { like = null; toList(); clearTimeout(debounce); debounce = setTimeout(() => run({ fly: true }), 180); });
   q.addEventListener("focus", () => { warmModel(); if (!wide()) sheetTo("full"); });
@@ -455,25 +896,41 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   let rowN = 0, animateRows = true;
   const rowSub = (t) => AD.rowSub?.(t) ?? t.sub ?? "";
   const rowHTML = (t, i, reason) => {
-    const playing = state.sel === t.id && !audio.paused, n = rowN++, r = reason ?? why.get(t.id);
-    return `<button class="trk ${state.sel === t.id ? "sel" : ""} ${playing ? "playing" : ""} ${n < 14 && animateRows ? "" : "q"}" data-id="${esc(t.id)}" style="--c:${tone(t)};--i:${n};--beat:0.6s">
-    <span class="pl">${!MEDIA ? `<i class="pd"></i>` : playing ? `<span class="eq"><i></i><i></i><i></i></span>` : ICON.play}</span>
+    const playing = state.sel === t.id && !audio.paused, n = rowN++, r = reason ?? why.get(t.id), dx = state.dissect.has(t.id);
+    const thumb = AD.thumbHTML ? AD.thumbHTML(t) : null;
+    if (state.view === "library" && state.libMode === "grid" && thumb && !like) {
+      return `<button class="gcard ${state.sel === t.id ? "sel" : ""} ${dx ? "dx" : ""}" data-id="${esc(t.id)}" style="--c:${tone(t)}">
+        <span class="gthumb">${thumb}</span>
+        <span class="gmeta"><b>${esc(t.name)}</b><small>${esc(t.path[2]?.[1] ?? rowSub(t))}</small></span>
+        ${AD.dissect ? `<span class="gdx ${dx ? "on" : ""}" data-dx="${esc(t.id)}" role="button" aria-label="Toggle dissect">${dx ? "✓" : "+"}</span>` : ""}
+      </button>`;
+    }
+    return `<button class="trk ${state.sel === t.id ? "sel" : ""} ${playing ? "playing" : ""} ${dx ? "dx" : ""} ${n < 14 && animateRows ? "" : "q"}" data-id="${esc(t.id)}" style="--c:${tone(t)};--i:${n};--beat:0.6s">
+    <span class="pl${thumb ? " hasimg" : ""}">${thumb ? thumb : !MEDIA ? `<i class="pd"></i>` : playing ? `<span class="eq"><i></i><i></i><i></i></span>` : ICON.play}</span>
     <span class="tt"><b>${esc(t.name)}</b><small>${esc(rowSub(t))}</small>${r ? `<em class="why">${esc(r)}</em>` : ""}</span>
     <span class="du">${t.media?.dur ? mmss(t.media.dur) : ""}${social.room.streams[t.id] ? `<small title="plays">▶ ${social.compact(social.room.streams[t.id])}</small>` : ""}</span><span class="hv ${state.picks.has(t.id) ? "on" : ""}" data-heart="${esc(t.id)}" role="button" aria-label="Like">${ICON.heart}${social.room.likes[t.id] ? `<small>${social.compact(social.room.likes[t.id])}</small>` : ""}</span></button>`;
   };
+  function dissectHTML() {
+    if (!AD.dissect) return "";
+    const items = [...state.dissect].map((id) => byId.get(id)).filter(Boolean);
+    return AD.dissect.render(items, { esc, tone, byId, all, graph: A.graph, sel: state.sel && byId.get(state.sel), copy, toast });
+  }
   function renderBody(scroll = true) {
     animateRows = scroll; rowN = 0;
     const hits = result.hits, sel = state.sel && byId.get(state.sel);
     if (state.view === "track" && sel) return paint(AD.briefing ? briefPageHTML(sel) : cardHTML(sel), scroll);
+    if (state.view === "dissect") return paint(dissectHTML(), scroll);
     if (state.view === "portfolio") return paint(portfolioHTML(), scroll);
     if (state.view === "ask") return paint(globalAskHTML(), scroll);
     if (state.view === "similar" && sel) return paint(similarHTML(), scroll);
     if (state.view === "community") return paint(communityHTML(), scroll);
     if (state.view === "library" && (state.browse !== "groups" || state.open)) return paint(browseHTML(), scroll);
     let html = browseBar();
+    const pr = state.project && projectList().find((p) => p.id === state.project);
+    if (pr?.summaryHTML) html += pr.summaryHTML({ esc, tone, byId });
     const sn = scope && !like && !state.q && A.graph.byId.get(scope);
     if (sn) return paint(html + scopeHTML(sn, hits), scroll);
-    const label = like ? `Like “${esc(like.name)}”` : state.q ? `“${esc(state.q)}”` : keepFn() || state.picksOnly ? "Filtered" : `Every ${NOUN[0]}`;
+    const label = pr ? pr.name : like ? `Like “${esc(like.name)}”` : state.q ? `“${esc(state.q)}”` : state.facet ? esc(FACETS.find((f) => f.id === state.facet)?.name ?? "Filtered") : keepFn() || state.picksOnly ? "Filtered" : `Every ${NOUN[0]}`;
     html += `<div class="sum"><b>${label}</b><span>${hits.length.toLocaleString()} ${noun(hits.length)}${result.ranked ? (like ? " · similar" : qv ? " · semantic" : " · words") : ""}</span></div>`;
     if (!state.q && !like) html += mineHTML();
     const best = state.q && result.ranked && !like ? hits.slice(0, 6) : [];
@@ -483,14 +940,15 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     const groups = new Map();
     hits.forEach((h, i) => { if (bestIds.has(h.t.id)) return; const f = grpOf(h.t); if (!groups.has(f)) groups.set(f, { f, best: i, rows: [] }); groups.get(f).rows.push(h.t); });
     const order = [...groups.values()].sort((a, b) => (result.ranked ? a.best - b.best : grp(a.f).i - grp(b.f).i));
-    const LIM = result.ranked ? 40 : 30;
+    const LIM = result.ranked ? 40 : state.libMode === "grid" ? 48 : 30;
+    const wrapGrid = (inner) => (state.libMode === "grid" && AD.thumbHTML ? `<div class="libgrid">${inner}</div>` : inner);
     if (like) html += `<section class="grp" style="--c:${tone(like)}"><h3><i></i>${esc(V.similar)}<small>${esc(AD.similarLegend ?? "")}</small></h3>${hits.slice(0, 80).map((h, i) => rowHTML(h.t, i)).join("")}</section>`;
     else for (const g of order) {
       const F = grp(g.f), more = g.rows.length - LIM;
       const subs = new Map(); for (const t of g.rows) { const [id, name, tint] = sub(t), e = subs.get(id) ?? { name, tint, n: 0, node: `a:${g.f}:${id}` }; e.n++; subs.set(id, e); }
       const styles = [...subs.values()].sort((a, b) => b.n - a.n).slice(0, 4).map((e) => `<span data-scope="${esc(e.node)}" style="--t:${tinted(g.f, e.tint)}"><i></i>${esc(e.name)}</span>`).join("");
       html += `<section class="grp" data-g="${esc(g.f)}" style="--c:${F.night}"><h3 data-focus="f:${esc(g.f)}"><i></i>${esc(F.name)}<small>${g.rows.length}${AD.groupNote ? ` · ${esc(AD.groupNote(g.rows))}` : ""}</small><em class="subs">${styles}</em></h3>
-      ${g.rows.slice(0, g.open ? 400 : LIM).map((t, i) => rowHTML(t, i)).join("")}${more > 0 ? `<button class="more" data-more="${esc(g.f)}">Show ${more} more</button>` : ""}</section>`;
+      ${wrapGrid(g.rows.slice(0, g.open ? 400 : LIM).map((t, i) => rowHTML(t, i)).join(""))}${more > 0 ? `<button class="more" data-more="${esc(g.f)}">Show ${more} more</button>` : ""}</section>`;
     }
     if (!hits.length) html += `<div class="empty">Nothing matches. Try fewer filters${state.q ? " or other words" : ""}.</div>`;
     if (state.q || like) html += mineHTML();
@@ -516,7 +974,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     }
   }
   // --- browse (core/browse.js) ---------------------------------------------------------------------------------
-  const browseBar = () => `<nav class="bmodes" role="tablist" aria-label="Browse by">${MODES.map(([id, name]) => `<button role="tab" data-browse="${id}" class="${state.browse === id && !state.open ? "on" : ""}" aria-selected="${state.browse === id}">${esc(name)}</button>`).join("")}</nav>`;
+  const browseBar = () => `<nav class="bmodes" role="tablist" aria-label="Browse by">${MODES.map(([id, name]) => `<button role="tab" data-browse="${id}" class="${state.browse === id && !state.open ? "on" : ""}" aria-selected="${state.browse === id}">${esc(name)}</button>`).join("")}${AD.thumbHTML ? `<span class="lm-sw"><button type="button" data-libmode="list" class="${state.libMode === "list" ? "on" : ""}" aria-label="List view" title="List">≡</button><button type="button" data-libmode="grid" class="${state.libMode === "grid" ? "on" : ""}" aria-label="Grid mosaic view" title="Grid">⊞</button></span>` : ""}</nav>`;
   const keptItems = () => result.hits.map((h) => h.t);
   const initials = (s) => String(s).replace(/^the\s+/i, "").split(/\s+/).slice(0, 2).map((w) => w[0] ?? "").join("").toUpperCase();
   const pageBtns = (n) => !MEDIA ? `<small>${n}</small>` : `<span class="bplay"><button data-bplay="play">${ICON.play}Play</button><button data-bplay="shuffle"><svg viewBox="0 0 20 20"><path d="M3 6h3l7 8h4M3 14h3l2-2.3M11 8.3 13 6h4M15 4l2 2-2 2M15 12l2 2-2 2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Shuffle</button></span><small>${n}</small>`;
@@ -584,7 +1042,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     el.innerHTML = `<i></i><b>${R.here}</b><span>here</span><span class="sep"></span><b>${social.compact(R.views)}</b><span>visits</span>`;
     el.classList.remove("tight"); const row = el.parentElement; if (row.scrollWidth > row.clientWidth + 1) el.classList.add("tight");
   }
-  addEventListener("resize", () => renderLive());
+  addEventListener("resize", () => renderLive(), appSig);
   let roomT = 0;
   social.onRoom(() => { renderLive(); renderPlayer(); clearTimeout(roomT); roomT = setTimeout(() => { if (tuning) return; if (state.view === "community" || state.view === "track") { const st = body.scrollTop; renderBody(false); body.scrollTop = st; } }, 120); });
   function startRadio(kind) {
@@ -609,6 +1067,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     // The global Ask page is about everything, so the selected item's strip would mislead there too.
     sheet.classList.toggle("briefed", (!!AD.briefing && state.view === "track" && has) || state.view === "ask");
     for (const id of ["#vn", "#pfn"]) { const el = $(id); if (el) el.textContent = result.hits.length.toLocaleString(); }
+    const dxn = $("#dxn"); if (dxn) dxn.textContent = state.dissect.size ? String(state.dissect.size) : "";
   }
   let lastView = HOME;
   function setView(v, scroll = true) {
@@ -646,6 +1105,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     const rows = [[t.path[0][1], AD.groups.find((G) => G.id === t.path[0][0])?.ask ?? ""], [t.path[1][1], sub2[1] ?? ""], [t.path[2][1], sub2[2] ?? ""], [`<em>${esc(t.name)}</em>`, esc(t.sub ?? "")]];
     const lk = social.room.likes[t.id] ?? 0, pl = social.room.streams[t.id] ?? 0;
     return `<article class="card" style="--c:${c}">
+      ${AD.cardHero ? AD.cardHero(t, { esc, tone, byId }) : ""}
       <div class="lin">${L.map((l, i) => `<div class="lv"><b>0${i + 1}</b><span class="k">${esc(l)}</span><span class="v">${i === 3 ? rows[i][0] : esc(rows[i][0])}</span>${rows[i][1] ? `<span class="s">${i === 3 ? rows[i][1] : esc(rows[i][1])}</span>` : ""}</div>`).join("")}</div>
       ${askHTML(t)}
       ${social.room.on ? `<div class="pop"><span>♥ <b>${social.compact(lk)}</b> ${lk === 1 ? "like" : "likes"}</span><span>▶ <b>${social.compact(pl)}</b> ${pl === 1 ? "play" : "plays"}</span><small>from everyone</small></div>` : ""}
@@ -654,7 +1114,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
       ${nbrs.length ? `<button class="tease" data-act="similar"><b>${esc(AD.teaseLabel ?? "Similar")}</b><span>${nbrs.slice(0, 3).map((n) => `<em style="--c:${tone(n.t)}">${esc(n.t.name)}</em>`).join("")}</span><small>see ${Math.max(nbrs.length, sim.length)}+ →</small></button>` : ""}
       ${AD.card ? AD.card(t, { esc, tone, byId }) : ""}
       ${layersHTML(t)}
-      <div class="acts"><button data-act="similar">More like this</button><button data-act="pick" class="${state.picks.has(t.id) ? "on" : ""}">${state.picks.has(t.id) ? `${esc(PICKS.on ?? "♥ Picked")}` : `${esc(PICKS.add ?? "♥ Pick")}`}</button>${(t.links ?? []).filter((l) => safeHref(l.url)).slice(0, 3).map((l) => link(`${l.label} ↗`, l.url)).join("")}</div>
+      <div class="acts"><button data-act="similar">More like this</button>${AD.dissect ? `<button data-act="dissect" class="${state.dissect.has(t.id) ? "on" : ""}">${state.dissect.has(t.id) ? "In Dissect ✓" : "+ Dissect"}</button>` : ""}${AD.lightbox ? `<button data-lightbox="${esc(t.id)}">Full screen</button>` : ""}<button data-act="pick" class="${state.picks.has(t.id) ? "on" : ""}">${state.picks.has(t.id) ? `${esc(PICKS.on ?? "♥ Picked")}` : `${esc(PICKS.add ?? "♥ Pick")}`}</button>${(t.links ?? []).filter((l) => safeHref(l.url)).slice(0, 3).map((l) => link(`${l.label} ↗`, l.url)).join("")}</div>
     </article>`;
   }
   // --- briefing page: the open item as a full-height, typeset page built from the adapter's sections ------------
@@ -843,11 +1303,28 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (!tuning) return; tuning = false; buzz();
     clearTimeout(tuneT); if (tune) retune();
     if (tunePaint) { tunePaint = false; const st = body.scrollTop; renderBody(false); body.scrollTop = st; }
-  });
+  }, appSig);
   body.addEventListener("input", (e) => {
     const inp = e.target.closest("input.tune"), t = state.sel && byId.get(state.sel); if (!inp || !t?.p) return;
-    if (!tune) tune = { seed: t.id, p: Object.fromEntries(Object.entries(t.p).filter(([k, v]) => v != null && words[k])), rows: null };
-    const k = inp.dataset.k, v = inp.value / 100; tune.p[k] = v;
+    if (!tune) tune = { seed: t.id, p: Object.fromEntries(Object.entries(t.p).filter(([k, v]) => v != null && words[k])), rows: null, notch: {}, step: {} };
+    const k = inp.dataset.k, raw = +inp.value;
+    // Magnetic sticky notches apply during pointer drag only so keyboard ArrowLeft/ArrowRight can reach every 1% value.
+    const snap = tuning ? stickySnap(raw, [0, 25, 50, 75, 100], 2.5) : { value: raw, snapped: false, notch: null };
+    if (snap.snapped) {
+      inp.value = String(snap.value);
+      if (tune.notch?.[k] !== snap.notch) {
+        if (tune.notch) tune.notch[k] = snap.notch;
+        haptic("detent", { pitch: 0.8 + (snap.value / 100) * 0.45 });
+      }
+    } else {
+      if (tune.notch) tune.notch[k] = null;
+      const bucket = Math.round(raw / 5);
+      if (tune.step?.[k] !== bucket) {
+        if (tune.step) tune.step[k] = bucket;
+        haptic("micro", { pitch: 0.78 + (raw / 100) * 0.48 });
+      }
+    }
+    const v = +inp.value / 100; tune.p[k] = v;
     const mb = inp.parentElement; let g = mb.querySelector(".tg"); if (!g) { g = document.createElement("i"); g.className = "tg"; mb.prepend(g); }
     g.style.left = `${v * 100}%`;
     const M = meters.find((x) => x.key === k); if (M?.stops) mb.parentElement.style.setProperty("--k", rampOf(M.stops, v));
@@ -885,19 +1362,22 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
 
   body.addEventListener("click", async (e) => {
     const heart = e.target.closest("[data-heart]"); if (heart) { e.stopPropagation(); return pick(heart.dataset.heart); }
+    const dxBtn = e.target.closest("[data-dx]"); if (dxBtn) { e.stopPropagation(); return toggleDissect(dxBtn.dataset.dx); }
+    const lbxBtn = e.target.closest("[data-lightbox]"); if (lbxBtn) { e.stopPropagation(); return openLightbox(lbxBtn.dataset.lightbox || state.sel); }
+    const lm = e.target.closest("[data-libmode]"); if (lm) { buzz(); return setLibMode(lm.dataset.libmode); }
     const op = e.target.closest("[data-open]"); if (op) { e.stopPropagation(); buzz(); return openPage(op.dataset.open); }
     const bm = e.target.closest("[data-browse]"); if (bm) { buzz(); state.browse = bm.dataset.browse; state.open = null; renderBody(true); return saveHash(); }
     if (e.target.closest("[data-back]")) { buzz(); state.open = null; renderBody(true); return saveHash(); }
     const bp = e.target.closest("[data-bplay]"); if (bp) { buzz(); return playPage(null, bp.dataset.bplay === "shuffle"); }
     const lt = e.target.closest("[data-lane-t]"); if (lt) { buzz(); return toggleLane(lt.dataset.laneT); }
-    const row = e.target.closest(".trk");
+    const row = e.target.closest(".trk, .gcard");
     if (row && !MEDIA) { buzz(); return select(row.dataset.id, { fly: true, keepScroll: false, from: row.closest("[data-blist]") ? null : state.view, view: "track", tuned: !!row.closest(".tunes") }); }
     if (row && row.closest("[data-blist]")) { buzz(); return row.dataset.id === state.sel && state.plist?.id?.startsWith("page:") ? togglePlay() : playPage(row.dataset.id); }
     if (row) { buzz(); const id = row.dataset.id; return id === state.sel ? togglePlay() : select(id, { play: true, fly: true, keepScroll: true, from: state.view, tuned: !!row.closest(".tunes") }); }
-    const sc = e.target.closest("[data-scope]"); if (sc) { e.stopPropagation(); buzz(); const n = A.graph.byId.get(sc.dataset.scope) ?? A.graph.root; A.focus(n.id); return showNode(n); }
-    const h = e.target.closest("[data-focus]"); if (h) { buzz(); return A.focus(h.dataset.focus); }
+    const sc = e.target.closest("[data-scope]"); if (sc) { e.stopPropagation(); buzz(); const n = A.graph.byId.get(sc.dataset.scope) ?? A.graph.root; A.focus(n.id); renderMetro(n); return showNode(n); }
+    const h = e.target.closest("[data-focus]"); if (h) { buzz(); const n = A.graph.byId.get(h.dataset.focus); if (n) { A.focus(n.id); renderMetro(n); } return; }
     const desc = e.target.closest(".desc"); if (desc) return desc.classList.toggle("open");
-    const more = e.target.closest("[data-more]"); if (more) { rowN = 0; more.outerHTML = result.hits.filter((x) => grpOf(x.t) === more.dataset.more && !bestIds.has(x.t.id)).slice(result.ranked ? 40 : 30).map((x, i) => rowHTML(x.t, i)).join(""); return; }
+    const more = e.target.closest("[data-more]"); if (more) { rowN = 0; const rest = result.hits.filter((x) => grpOf(x.t) === more.dataset.more && !bestIds.has(x.t.id)).slice(result.ranked ? 40 : state.libMode === "grid" ? 48 : 30); more.outerHTML = state.libMode === "grid" && AD.thumbHTML ? `<div class="libgrid">${rest.map((x, i) => rowHTML(x.t, i)).join("")}</div>` : rest.map((x, i) => rowHTML(x.t, i)).join(""); return; }
     const mn = e.target.closest("[data-mine]"); if (mn) { buzz(); return importMenu(); }
     const mp = e.target.closest("[data-mpl]"); if (mp) { buzz(); return playMine(mp.dataset.mpl); }
     const goId = e.target.closest("[data-go]"); if (goId && byId.has(goId.dataset.go)) { buzz(); return select(goId.dataset.go, { fly: true, view: "track" }); }
@@ -905,8 +1385,13 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     const pp = e.target.closest("[data-plplay]"); if (pp) { buzz(); return playPlaylist(pp.dataset.plplay); }
     const px = e.target.closest("[data-plx]"); if (px) { buzz(); await social.unpublish(px.dataset.plx).catch(() => {}); return toast("List unpublished"); }
     const rb = e.target.closest("[data-radio]"); if (rb) return startRadio(rb.dataset.radio);
-    const act = e.target.closest("[data-act]")?.dataset.act, t = state.sel && byId.get(state.sel);
-    if (!act || !t) return;
+    const actEl = e.target.closest("[data-act]"), act = actEl?.dataset.act, t = state.sel && byId.get(state.sel);
+    if (!act) return;
+    if (act === "clear-dissect") return clearDissect();
+    if (act === "clear-project") return setProject(null);
+    if (act === "dissect" && (actEl.dataset.id || t)) return toggleDissect(actEl.dataset.id ?? t.id);
+    if (AD.onAction && await AD.onAction(act, actEl, { item: t, dissect: [...state.dissect].map((id) => byId.get(id)).filter(Boolean), all, byId, graph: A.graph, copy, toast, select, setFacet, setLens, setLayout, setProject, toggleDissect, openLightbox })) return;
+    if (!t) return;
     if (act === "pick") pick(t.id);
     if (act === "share") return shareLink();
     if (act === "reseed") { reseed(); return renderBody(true); }
@@ -914,8 +1399,8 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (act === "similar") { if (scorers.length) return setView("similar"); like = t; q.value = ""; state.view = "library"; run({ fly: true }); }
   });
   function pick(id) {
-    buzz();
     const on = !state.picks.has(id);
+    haptic(on ? "keep" : "release");
     on ? state.picks.add(id) : state.picks.delete(id);
     store.set("picks", [...state.picks]);
     social.like(id, on);
@@ -945,8 +1430,8 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     fi.onchange = async () => { const f = fi.files[0]; if (f) ta.value = await f.text(); };
     m.querySelector("[data-go-imp]").onclick = () => { const v = ta.value.trim(); if (!v) return; m.close(); buzz(); try { addMine(IMP.parse(v, all)); } catch (e) { toast(e.message); } };
   }
-  addEventListener("dragover", (e) => { if (IMP && [...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) e.preventDefault(); });
-  addEventListener("drop", async (e) => { const f = IMP && [...(e.dataTransfer?.files ?? [])].find((x) => /\.(csv|txt)$/i.test(x.name) || x.type.startsWith("text/")); if (f) { e.preventDefault(); try { addMine(IMP.parse(await f.text(), all)); } catch (err) { toast(err.message); } } });
+  addEventListener("dragover", (e) => { if (IMP && [...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) e.preventDefault(); }, appSig);
+  addEventListener("drop", async (e) => { const f = IMP && [...(e.dataTransfer?.files ?? [])].find((x) => /\.(csv|txt)$/i.test(x.name) || x.type.startsWith("text/")); if (f) { e.preventDefault(); try { addMine(IMP.parse(await f.text(), all)); } catch (err) { toast(err.message); } } }, appSig);
   function forgetMine() { all = all.filter((t) => t.src !== "mine"); byId = new Map(all.map((t) => [t.id, t])); mine.ids = []; store.set("mine", null); for (const k in orgs) delete orgs[k]; org = orgFor(state.lens); atlasIds = ""; toast("Your list is gone from this device"); run({ fly: true }); }
   const mineHTML = () => {
     if (!IMP || cast.isTV) return "";
@@ -991,6 +1476,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     }
     if (fly) focusSel();
     A.setPlaying(playState());
+    syncCrossLinks(); renderMetro();
     renderViews(); if (tuned && tuning) { tunePaint = true; paintTune(); } else { const st = body.scrollTop; renderBody(false); if (keepScroll) body.scrollTop = st; else body.scrollTop = 0; }
     renderPlayer(); saveHash();
     // The item opens in the sheet (side panel on desktop), never a separate page: a dot, a row, a deep link alike.
@@ -1015,10 +1501,12 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     const pt = $("#pt"), fresh = (t?.id ?? null) !== renderPlayer.id; renderPlayer.id = t?.id ?? null;
     if (fresh) nowPlaying(t);
     if (fresh && !reduced && !pt.classList.contains("sw-l") && !pt.classList.contains("sw-r")) { pt.classList.remove("in"); void pt.offsetWidth; pt.classList.add("in"); }
-    pt.innerHTML = t ? `<b>${esc(t.name)}</b><small>${esc(AD.playerSub?.(t) ?? t.sub ?? "")}</small>` : state.mapFeel && lit ? `<b>${lit.toLocaleString()} ${esc(grp(state.mapFeel)?.name ?? "")}</b><small>tap a dot</small>` : `<b>Tap a dot</b><small>${esc(AD.tapHint ?? "to open it")}</small>`;
-    $("#pm").innerHTML = t ? (AD.playerMeta?.(t) ?? []).filter(Boolean).map((x, i) => `<span${i === 0 ? ' class="f"' : ""}>${i === 0 ? "<i></i>" : ""}${esc(x)}</span>`).join("") + (t.media?.dur ? `<span>${mmss(t.media.dur)}</span>` : "") : `<span>${esc(AD.idleHint ?? "Drag the map to wander · search a vibe")}</span>`;
+    pt.innerHTML = t ? `<b>${esc(t.name)}</b><small>${esc(AD.playerSub?.(t) ?? t.sub ?? "")}</small>` : state.mapFeel && lit ? `<b>${lit.toLocaleString()} ${esc(grp(state.mapFeel)?.name ?? "")}</b><small>${esc(AD.emptyTitle ?? "tap a dot")}</small>` : `<b>${esc(AD.emptyTitle ?? "Tap a dot")}</b><small>${esc(AD.tapHint ?? "to open it")}</small>`;
+    $("#pm").innerHTML = t ? (AD.playerMeta?.(t) ?? []).filter(Boolean).map((x, i) => `<span${i === 0 ? ' class="f"' : ""}>${i === 0 ? "<i></i>" : ""}${esc(x)}</span>`).join("") + (t.media?.dur ? `<span>${mmss(t.media.dur)}</span>` : "") : `<span>${esc(AD.idleHint ?? "Drag the map to wander · tap a dot to inspect")}</span>`;
     const pp = $("#pp"), paused = audio.paused; if (pp) { pp.innerHTML = paused ? ICON.play : ICON.pause; pp.setAttribute("aria-label", paused ? "Play" : "Pause"); }
     $("#ph").classList.toggle("on", !!t && state.picks.has(t.id));
+    const pdx = $("#pdx"); if (pdx) { pdx.classList.toggle("on", !!t && state.dissect.has(t.id)); pdx.disabled = !t; }
+    const pfs = $("#pfs"); if (pfs) pfs.disabled = !t;
     const lk = t && social.room.likes[t.id]; $("#ph").dataset.n = lk ? social.compact(lk) : "";
     const pr = $("#pr"); if (pr) { pr.classList.toggle("on", !!state.radio); pr.title = state.radio ? "Radio on" : "Radio"; }
   }
@@ -1079,44 +1567,79 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   onTap("#pn", () => step(1));
   onTap("#pv", () => step(-1));
   $("#ph").onclick = (e) => { e.stopPropagation(); if (state.sel) pick(state.sel); };
+  $("#pdx") && ($("#pdx").onclick = (e) => { e.stopPropagation(); if (state.sel) toggleDissect(state.sel); });
+  $("#pfs") && ($("#pfs").onclick = (e) => { e.stopPropagation(); if (state.sel) openLightbox(state.sel); });
   $("#ps").onclick = (e) => { e.stopPropagation(); shareLink(); };
   onTap("#pr", () => startRadio(state.radio ?? "ear"));
   onTap("#pc", () => { buzz(); castMenu(); });
   $("#live").onclick = () => { buzz(); setView("community"); };
   { const mb = $("#motion"), on = store.get("motion", true) !== false;
     const set = (v) => { A.setMotion(v); mb.setAttribute("aria-pressed", String(v)); store.set("motion", !!v); };
-    set(on); mb.hidden = reduced;
+    set(on); mb.hidden = reduced || CMD_MENU;
     mb.onclick = () => { const v = !A.motion; set(v); haptic("select"); toast(v ? "Motion on · labels hide while the map moves" : "Motion off · labels stay"); }; }
   body.addEventListener("submit", async (e) => {
     if (e.target.id !== "pub") return; e.preventDefault();
     const name = $("#pubname").value.trim(); if (!name || !state.picks.size) return toast("Name it first");
     try { const id = await social.publish(name, [...state.picks]); buzz(); toast(`Published “${name}”`); state.plist = null; renderBody(false); history.replaceState(null, "", location.pathname + location.search + "#pl=" + id); } catch (err) { toast(err.message === "limit" ? "20 lists per person" : "Couldn't publish right now"); }
   });
-  { // scrub: the thumb items the finger every move; the media seeks once, on release
-    const sc = $(".scrub") ?? document.createElement("div"); let on = false;
+  { // scrub: the thumb items the finger every move with beat/bar/notch detents; the media seeks once, on release
+    const sc = $(".scrub") ?? document.createElement("div"); let on = false, lastBucket = -1, lastX = 0, lastAt = 0;
     if (!sc.isConnected) sc.innerHTML = `<div class="track"></div>`;
-    const tr = sc.querySelector(".track"), at = (e) => { const r = tr.getBoundingClientRect(); scrubK = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)); tick(); };
-    sc.addEventListener("pointerdown", (e) => { e.stopPropagation(); on = true; sc.setPointerCapture(e.pointerId); sc.classList.add("on"); at(e); });
+    const tr = sc.querySelector(".track"), at = (e) => {
+      const r = tr.getBoundingClientRect();
+      const k = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+      scrubK = k;
+      const now = performance.now(), vel = lastAt ? Math.min(1, Math.abs(e.clientX - lastX) / Math.max(16, now - lastAt) / 1.4) : 0;
+      lastX = e.clientX; lastAt = now;
+      const bucket = Math.round(k * 20);
+      if (bucket !== lastBucket) {
+        lastBucket = bucket;
+        haptic(bucket % 5 === 0 ? "detent" : "micro", { velocity: vel, pitch: 0.8 + k * 0.45 });
+      }
+      tick();
+    };
+    sc.addEventListener("pointerdown", (e) => { e.stopPropagation(); on = true; lastBucket = -1; lastX = e.clientX; lastAt = performance.now(); try { sc.setPointerCapture(e.pointerId); } catch {} sc.classList.add("on"); haptic("touch"); at(e); });
     sc.addEventListener("pointermove", (e) => on && at(e));
-    const off = (e) => { if (on && e.type === "pointerup" && audio.duration) audio.currentTime = scrubK * audio.duration; on = false; scrubK = null; sc.classList.remove("on"); tick(); };
+    const off = (e) => { if (on && e.type === "pointerup" && audio.duration) { audio.currentTime = scrubK * audio.duration; haptic("land"); } on = false; scrubK = null; lastBucket = -1; sc.classList.remove("on"); tick(); };
     sc.addEventListener("pointerup", off); sc.addEventListener("pointercancel", off);
   }
   addEventListener("keydown", (e) => {
-    if (e.target === q || e.target.closest?.("textarea, input")) return;
+    if (e.target === q || e.target.closest?.("textarea, input, select")) return;
+    if (sm.open) {
+      if (e.key === "Escape") { e.preventDefault(); if (sm.panel !== "root") setMenuPanel("root"); else closeSort(true); return; }
+      if (e.key === "ArrowLeft" && sm.panel !== "root") { e.preventDefault(); setMenuPanel("root"); return; }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const pane = sortMenu.querySelector(sm.panel === "root" ? ".sm-root" : ".sm-sub") ?? sortMenu;
+        const btns = [...pane.querySelectorAll("button:not([disabled])")];
+        if (btns.length) {
+          e.preventDefault();
+          const i = btns.indexOf(document.activeElement);
+          const next = e.key === "ArrowDown" ? (i < 0 ? 0 : (i + 1) % btns.length) : (i < 0 ? btns.length - 1 : (i - 1 + btns.length) % btns.length);
+          btns[next]?.focus();
+          return;
+        }
+      }
+    }
     if (e.key === "/") { e.preventDefault(); q.focus(); }
     if (e.key === " " && MEDIA) { e.preventDefault(); togglePlay(); }
+    if (e.key === "t" && AD.themes !== false && AD.themes != null) setTheme(state.theme === "dark" ? "light" : "dark");
+    if (e.key === "1" && LAYOUTS.includes("radial")) setLayout("radial");
+    if (e.key === "2" && LAYOUTS.includes("tree")) setLayout("tree");
+    if (e.key === "3" && LAYOUTS.includes("wall")) setLayout("wall");
+    if (e.key === "d" && AD.dissect && state.sel) toggleDissect(state.sel);
+    if (e.key === "f" && AD.lightbox && state.sel) openLightbox(state.sel);
     if (e.key === "ArrowDown" || e.key === "j") step(1);
     if (e.key === "ArrowUp" || e.key === "k") step(-1);
     if (e.key === "ArrowRight" && audio.duration) audio.currentTime = Math.min(audio.duration, audio.currentTime + 5);
     if (e.key === "ArrowLeft") audio.currentTime = Math.max(0, audio.currentTime - 5);
-    if (e.key === "Escape") { A.focus("root"); showNode(null); }
-  });
+    if (e.key === "Escape") { A.fitAll(650); showNode(null); renderMetro(A.graph.root); }
+  }, appSig);
 
   // --- url state, pretty links & sharing ---------------------------------------------------------------
   const pretty = !!document.querySelector("base[href='/']") && !!AD.pretty; // served at a root that rewrites /<noun>/<slug>
   let slugs = { bySlug: new Map(), byId: new Map() };
   const prettyOn = () => pretty && !share?.base;
-  const hashOpts = { defaultLens: "path", defaultView: HOME, defaultBrowse: "groups" };
+  const hashOpts = { defaultLens: "path", defaultView: HOME, defaultBrowse: "groups", defaultLayout: DEF_LAYOUT };
   const hashOf = () => encodeHash({ ...state, picks: state.picksOnly || sharedPicks ? state.picks : new Set(), plist: state.plist }, { ...hashOpts, selInPath: prettyOn() && !!slugs.byId.get(state.sel) });
   let hashT = 0, sharedPicks = false;
   function saveHash() { clearTimeout(hashT); hashT = setTimeout(() => { const h = hashOf(); history.replaceState(null, "", urlPath() + location.search + (h ? "#" + h : "")); }, 250); }
@@ -1131,11 +1654,18 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   const itemHref = (id) => { const t = byId.get(id); if (!t) return null; const sl = prettyOn() && slugs.byId.get(id); return sl ? `/${AD.pretty}/${sl}` : "#t=" + encodeURIComponent(id); };
   const picksLink = () => appLink() + "#p=" + [...state.picks].map(encodeURIComponent).join(",");
   const roomLink = (code) => (prettyOn() ? `${location.origin}/room/${code}` : appLink() + "#room=" + code);
-  const hashSpec = () => ({ lenses: LENSES.map((L) => L.id), views: VIEWS, browse: MODES.map(([id]) => id), item: (id) => byId.has(id), pin: (id) => (AD.pins ?? []).some((P) => P.id === id) });
+  const hashSpec = () => ({ lenses: LENSES.map((L) => L.id), views: VIEWS, browse: MODES.map(([id]) => id), layouts: LAYOUTS, item: (id) => byId.has(id), pin: (id) => (AD.pins ?? []).some((P) => P.id === id), facet: (id) => FACETS.some((f) => f.id === id), project: (id) => projectList().some((p) => p.id === id) });
   function readHash() {
-    const h = decodeHash(location.hash, hashSpec());
+    const raw = location.hash;
+    // Backwards compatibility with legacy #project:<id> and #<technique-id> hashes
+    const pm = /^#project:([^&]+)$/.exec(raw);
+    if (pm) { const pid = decodeURIComponent(pm[1]); if (projectList().some((p) => p.id === pid)) state.project = pid; }
+    const h = decodeHash(raw, hashSpec());
     q.value = h.q; state.gs = h.gs; state.pins = h.pins;
     if (h.lens) state.lens = h.lens; if (h.view) state.view = h.view; if (h.browse) state.browse = h.browse; if (h.open) state.open = h.open;
+    if (h.layout) state.layout = h.layout; if (h.facet) state.facet = h.facet; if (h.project) state.project = h.project;
+    if (h.libMode) state.libMode = h.libMode;
+    if (h.dissect?.length) state.dissect = new Set(h.dissect);
     if (h.picks.length) { h.picks.forEach((id) => state.picks.add(id)); state.picksOnly = true; sharedPicks = true; toast(`${h.picks.length} shared ${noun(h.picks.length)} · showing them; tap ${PICKS.label} for everything`); }
     pendingPlist = h.plist; pendingRoom = h.room;
     const p = readPath(location.pathname, AD.pretty ?? "item");
@@ -1146,7 +1676,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   }
   let pendingPlist = null, pendingRoom = null;
   // A followed in-app link (#t=<id>, e.g. a briefing's link(id)) opens that item; replaceState never fires this.
-  addEventListener("hashchange", () => { const id = decodeHash(location.hash, hashSpec()).sel; if (id && id !== state.sel && byId.has(id)) select(id, { fly: true, view: "track", deep: true }); });
+  addEventListener("hashchange", () => { const id = decodeHash(location.hash, hashSpec()).sel; if (id && id !== state.sel && byId.has(id)) select(id, { fly: true, view: "track", deep: true }); }, appSig);
   const qr = (text) => renderSVG(text, { border: 2, pixelSize: 8, whiteColor: "#ece8df", blackColor: "#0d1112" });
   const bare = (u) => u.replace(/^https?:\/\//, "");
   function shareLink() {
@@ -1220,10 +1750,10 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   if (cast.isTV) document.documentElement.classList.add("tv", "tv-" + cast.tvKind);
 
   // --- boot ---------------------------------------------------------------------------------------
-  { const ro = new ResizeObserver(() => { measureGeo(); if (!wide() && !sh.drag) sheetTo(sh.target); atlasRefit(); }); ro.observe($(".top")); ro.observe($(".dock")); ro.observe(rail); }
-  new ResizeObserver(() => fitSubs()).observe(body);
-  new ResizeObserver(() => { measureGeo(); if (!wide() && !sh.drag && !sh.raf) sh.raf = requestAnimationFrame(sheetStep); }).observe($("#player"));
-  addEventListener("resize", () => { measureGeo(); if (!wide()) { sh.y = snaps()[sh.target]; setSheetY(sh.y); } else { sheet.style.transform = rail.style.transform = ""; } atlasRefit(); });
+  observeRO(() => { measureGeo(); if (!wide() && !sh.drag) sheetTo(sh.target); atlasRefit(); }, $(".top"), $(".dock"), rail);
+  observeRO(() => fitSubs(), body);
+  observeRO(() => { measureGeo(); if (!wide() && !sh.drag && !sh.raf) sh.raf = requestAnimationFrame(sheetStep); }, $("#player"));
+  addEventListener("resize", () => { measureGeo(); if (!wide()) { sh.y = snaps()[sh.target]; setSheetY(sh.y); } else { sheet.style.transform = rail.style.transform = ""; } atlasRefit(); }, appSig);
   if (!cast.isTV && matchMedia("(pointer: coarse)").matches && !matchMedia("(display-mode: fullscreen), (display-mode: standalone)").matches && document.documentElement.requestFullscreen && AD.fullscreenHint !== false) {
     const off = () => store.get("fs", "") === "no", FSH_MS = 3500;
     const fsHint = (delay, armNow) => {
@@ -1245,9 +1775,12 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   }
 
   measureGeo(); sheetPointer();
+  setTheme(state.theme);
   sh.y = innerHeight; sheetTo("peek");
-  const dataUrl = new URL(AD.data ?? "data/atlas.json", new URL(base, document.baseURI)).href;
-  const cat = await fetch(dataUrl).then((r) => { if (!r.ok) throw new Error(`${AD.data} ${r.status}`); return r.json(); }).catch((e) => { body.innerHTML = `<div class="empty">Could not load the data (${esc(e.message)}).</div>`; throw e; });
+  const cat = typeof AD.data === "function"
+    ? await AD.data({ base, root })
+    : await fetch(new URL(AD.data ?? "data/atlas.json", new URL(base, document.baseURI)).href).then((r) => { if (!r.ok) throw new Error(`${AD.data} ${r.status}`); return r.json(); }).catch((e) => { body.innerHTML = `<div class="empty">Could not load the data (${esc(e.message)}).</div>`; throw e; });
+  if (cat.projects) projects = cat.projects;
   const ierr = validateItems(cat.items, AD); if (ierr.length) console.warn("atlas items:", ierr.slice(0, 10));
   const vecBuf = AD.vectors ? await fetch(new URL(AD.vectors, new URL(base, document.baseURI)).href).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null) : null;
   const dim = cat.dim ?? DIM;
@@ -1256,6 +1789,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   // Vectors for every item (a static build) or for the leading ones only (a host that merges live records after the
   // embedded ones); items without one are embedded in the browser once the model loads (adapter.embedMissing !== false).
   hasVectors = attachVectors(all, vecBuf, dim) > 0;
+  if (!hasVectors && AD.embedMissing === false && ai) ai.hidden = true;
   const kept = store.get("mine", null); if (kept?.items?.length) for (const t of kept.items) all.push(prepHay({ ...t, src: "mine" }, hayFn)); mine.ids = (kept?.ids ?? []).filter(Boolean);
   byId = new Map(all.map((t) => [t.id, t])); mine.ids = mine.ids.filter((id) => byId.has(id)); slugs = slugIndex(all.filter((t) => t.src !== "mine"), AD.slug);
   measure(all, AD); // percentiles for every lens key and meter (t.p)
@@ -1263,9 +1797,13 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   await document.fonts?.ready;
   org = orgFor("path");
   A.setTracks(all, org); A.fitAll(1);
-  const t0 = readHash(), v0 = state.view; setLens(state.lens, false);
+  const t0 = readHash(), v0 = state.view;
+  if (state.layout !== A.layoutMode) setLayout(state.layout, false);
+  if (state.facet) setFacet(state.facet, false);
+  setLens(state.lens, false);
   await run({ fly: !!(state.q || keepFn() || state.picksOnly) });
   if (t0 && byId.has(t0)) select(t0, { fly: true, view: v0 === HOME || v0 === "library" ? "track" : v0, deep: true }); else renderViews();
+  syncCrossLinks(); renderMetro();
   if (state.q) warmModel(); else if (!cast.isTV && !matchMedia("(pointer: coarse)").matches && hasVectors) setTimeout(warmModel, 2500);
   renderPlayer();
   if (online()) {
@@ -1274,7 +1812,18 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (!cast.isTV && pendingRoom && /^[a-z0-9]{6}$/i.test(pendingRoom)) joinPrompt(pendingRoom.toLowerCase());
     social.join(() => ({ track: state.sel, playing: !audio.paused })).then(async () => { const back = await social.syncLikes(new Set(store.get("picks", []))); if (back.length) { back.forEach((id) => state.picks.add(id)); store.set("picks", [...state.picks]); renderChips(); } renderBody(false); });
   }
-  const api = { A, state, adapter: AD, get all() { return all; }, get result() { return result; }, audio, select, run, setView, setLens, sheetTo, modelReady, addMine, startRadio, toggleLane };
+  function destroy() {
+    appAC.abort();
+    for (const ro of appROs) ro.disconnect();
+    appROs.length = 0;
+    clearTimeout(hashT);
+    clearTimeout(tuneT);
+    if (sh.raf) { cancelAnimationFrame(sh.raf); sh.raf = 0; }
+    try { audio.pause(); } catch {}
+    A.destroy();
+    if (window.__atlas === api) delete window.__atlas;
+  }
+  const api = { A, state, adapter: AD, get all() { return all; }, get result() { return result; }, audio, select, run, setView, setLens, setLayout, setTheme, setFacet, setProject, toggleDissect, clearDissect, openLightbox, setLibMode, openSort, closeSort, setMenuPanel, sheetTo, modelReady, addMine, startRadio, toggleLane, destroy };
   window.__atlas = api;
   return api;
 }

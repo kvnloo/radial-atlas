@@ -2,7 +2,7 @@
 // a couple of thousand dots pan, pinch and fly at 60 fps on a phone. Extracted from Sound Atlas (fframestudio
 // web/src/music-atlas/atlas.js) with the taxonomy taken from the adapter: rings come from an organisation's path
 // (core/adapter.js organise), leaves sit in their wedge's outer band ordered by the adapter's radius key (low inside).
-import { radialLayout } from "../core/layout.js";
+import { atlasLayout } from "../core/layout.js";
 import { shade } from "../core/color.js";
 import { seedOf, tuft, zoomDamp } from "../core/motion.js";
 import { pose as basePose, tuftOf as baseTuftOf } from "./dance.js";
@@ -19,10 +19,10 @@ const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 // `org` (core/adapter.js organise) supplies each item's three rings; leaves keep their item id, so switching
-// organisation morphs every dot to its new wedge.
-export function layout(items, org = null, leafOrder, title = "Atlas", opts = {}) {
-  if (!org) { const g = radialLayout([], { pathOf: () => [], title, ...opts }); g.styles = g.wedges; g.colors = null; return g; }
-  const g = radialLayout(items, { pathOf: org.path, leafOrder, title, ...opts });
+// organisation or layout mode (radial | tree | wall) morphs every dot/card smoothly to its new position.
+export function layout(items, org = null, leafOrder, title = "Atlas", opts = {}, mode = "radial") {
+  if (!org) { const g = atlasLayout([], { pathOf: () => [], title, mode, ...opts }); g.styles = g.wedges; g.colors = null; return g; }
+  const g = atlasLayout(items, { pathOf: org.path, leafOrder, title, mode, ...opts });
   g.styles = g.wedges; g.colors = org.byId; // `styles`: the ring-3 wedges (the source's name for them)
   return g;
 }
@@ -105,9 +105,17 @@ void main() {
   };
 }
 
-export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, onDetent, onGroup, onLayer, lite = false, leafOrder, title = "Atlas", caps = true,
-  pose = basePose, tuftOf = baseTuftOf, decay = () => 5, ringed = () => false, big = () => false, activity = null, layoutOpts = {} }) {
+export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, onDown, onCamera, onHold, onDetent, onGroup, onLayer, lite = false, leafOrder, title = "Atlas", caps = true, levels = null,
+  pose = basePose, tuftOf = baseTuftOf, decay = () => 5, ringed = () => false, big = () => false, activity = null, layoutOpts = {}, layoutMode: initMode = "radial",
+  leafImage = null, leafCard = null, drawIcon = null, animatedItem = null, guardLabels = false, keepEdgeTag = null }) {
   const cap = (s) => (caps ? String(s).toUpperCase() : String(s));
+  const LV = levels ?? ["Group", "Sub-group", "Technique", "Item"];
+  const CARD_CFG = { radialW: 13.5, radialH: 17, ...(leafCard ?? {}) };
+  const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const sig = ac ? { signal: ac.signal } : undefined;
+  let destroyed = false;
+  let edgeTagKeep = typeof keepEdgeTag === "function" ? keepEdgeTag : () => keepEdgeTag;
+  const labelStats = guardLabels ? (canvas.__labels = { drawn: 0, moved: 0, cut: 0, dropped: 0, outside: 0 }) : null;
   // Two layers: `layer` caches the static atlas (bands, edges, dots, nodes, labels) and is only
   // redrawn when the camera, data or an animation changes it; playback then costs one blit plus
   // the beat ring and pills per frame.
@@ -123,15 +131,16 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
   const gl = glc && glc.getContext("webgl", { antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false });
   const gp = gl && glDance(gl);
   if (gp) { glc.className = "atlas-fly"; glc.setAttribute("aria-hidden", "true"); canvas.after(glc); }
-  let flyOn = false, step = false;
-  let dots = null, g = layout([], null, leafOrder, title, layoutOpts), dpr = 1, W = 0, H = 0, theme = "dark";
+  let flyOn = false, step = false, layoutMode = initMode, lastItems = [];
+  let dots = null, g = layout([], null, leafOrder, title, layoutOpts, layoutMode), dpr = 1, W = 0, H = 0, theme = "dark";
   const cam = { x: 0, y: 0, s: 0.3 };
-  let lens = null, links = null, linkK = 1;
+  let lens = null, links = null, linkK = 1, crossLinks = null, crossK = 1;
+  let dissectIds = new Set(), dissectShared = new Set();
   const wedge = { id: null, g: null, a0: 0, a1: 0 };
   let tween = null, vel = null, lit = null, focusId = "root", featured = [], playing = null, bloom0 = performance.now(), raf = 0, last = performance.now();
   const pal = () => (theme === "dark"
-    ? { bg: "#0d1112", ink: "#ece8df", mute: "#8f8a80", dim: "#39403f", line: "#2a3033", panel: "rgba(16,21,22,.86)" }
-    : { bg: "#f4f2ed", ink: "#1b1a17", mute: "#8a857a", dim: "#cfcbc1", line: "#dedad1", panel: "rgba(250,249,246,.9)" });
+    ? { bg: "#0d1112", ink: "#ece8df", mute: "#8f8a80", dim: "#39403f", line: "#2a3033", panel: "rgba(16,21,22,.88)", gold: "#d7b986" }
+    : { bg: "#f4f2ed", ink: "#1b1a17", mute: "#787368", dim: "#cfcbc1", line: "#dcd7cd", panel: "rgba(250,249,246,.92)", gold: "#9e7322" });
   // A node's colour: its ring-1 hue, shifted by its ring-2 tint (cached; the renderer batches by string).
   const tints = new Map();
   // Motion encodes energy: a beat's glow decays fast for driving groups and lingers for dark, slow ones.
@@ -149,21 +158,24 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
   const col = (top) => { const F = top && g.colors?.[top]; return F ? (theme === "dark" ? F.night : F.color) : pal().mute; };
 
   function resize() {
+    if (destroyed) return;
     const r = canvas.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return;
     dpr = Math.min(devicePixelRatio || 1, 3); W = r.width; H = r.height;
     canvas.width = layer.width = Math.round(W * dpr); canvas.height = layer.height = Math.round(H * dpr);
     if (fly) { fly.width = canvas.width; fly.height = canvas.height; flyOn = false; layerKey = ""; }
     if (gp) { glc.width = canvas.width; glc.height = canvas.height; }
     gen++; kick();
   }
-  new ResizeObserver(resize).observe(canvas);
+  const ro = new ResizeObserver(resize);
+  ro.observe(canvas);
 
   // --- data ---------------------------------------------------------------------------------
   let org = null;
   function setTracks(items, o = org) {
-    org = o; tints.clear();
+    org = o; lastItems = items; tints.clear();
     const old = g.byId, first = old.size <= 1;
-    g = layout(items, org, leafOrder, title, layoutOpts);
+    g = layout(items, org, leafOrder, title, layoutOpts, layoutMode);
     for (const n of g.byId.values()) {
       const o = old.get(n.id);
       if (first) { n.dx = n.x; n.dy = n.y; n.al = 0; continue; } // first load: the bloom does the motion
@@ -172,14 +184,39 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
       n.dx = from.dx ?? from.x ?? 0; n.dy = from.dy ?? from.y ?? 0; n.al = o ? o.al : 0;
     }
     if (form && !assignForm()) form = null;
+    if (glow) glow.f = g.byId.get("f:" + glow.gid) ?? null;
     gen++; applyLit(); kick();
+  }
+  function setLayoutMode(mode, refit = true) {
+    if (!["radial", "tree", "wall"].includes(mode) || mode === layoutMode) return;
+    layoutMode = mode;
+    if (org) setTracks(lastItems, org);
+    if (refit) fitAll(700);
   }
   function applyLit() {
     const on = lit ? new Set() : null;
     if (lit) for (const id of lit) { for (let n = g.byId.get(id); n; n = n.parent) on.add(n.id); }
-    for (const n of g.byId.values()) n.target = !on || on.has(n.id) ? 1 : n.level === 4 ? 0.1 : 0.22;
+    const dxOn = dissectIds.size > 0;
+    const dxKeep = dxOn ? new Set() : null;
+    if (dxOn) {
+      for (const id of dissectIds) for (let n = g.byId.get(id); n; n = n.parent) dxKeep.add(n.id);
+      for (const id of dissectShared) for (let n = g.byId.get(id); n; n = n.parent) dxKeep.add(n.id);
+    }
+    for (const n of g.byId.values()) {
+      if (dxOn) { n.target = dxKeep.has(n.id) ? 1 : n.level === 4 ? 0.14 : 0.2; continue; }
+      n.target = !on || on.has(n.id) ? 1 : n.level === 4 ? 0.12 : 0.24;
+    }
   }
   function setLit(ids) { lit = ids ? new Set(ids) : null; applyLit(); kick(); }
+  function setDissect(ids, shared = []) {
+    dissectIds = new Set(ids ?? []);
+    dissectShared = new Set(shared ?? []);
+    gen++; applyLit(); kick();
+  }
+  function setCrossLinks(list) {
+    crossLinks = list?.length ? { list, t0: performance.now() } : null;
+    gen++; kick();
+  }
   let backdrop = false;
   function setBackdrop(v) { backdrop = !!v; layerKey = ""; kick(); }
   function setFeatured(ids) { featured = ids.slice(0, 8); kick(); }
@@ -251,9 +288,17 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
   const R = () => region?.() ?? { x: 0, y: 0, w: W, h: H };
   function boxOf(ids, pad = 0.86, max = 5) {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (const id of ids) { const n = g.byId.get(id); if (!n) continue; const r = n.level === 4 ? 16 : 40; x0 = Math.min(x0, n.x - r); y0 = Math.min(y0, n.y - r); x1 = Math.max(x1, n.x + r); y1 = Math.max(y1, n.y + r); }
-    if (!isFinite(x0)) { const o = g.outer + 30; x0 = y0 = -o; x1 = y1 = o; }
-    const r = R(), s = clamp(Math.min((r.w * pad) / (x1 - x0), (r.h * pad) / (y1 - y0)), 0.05, max);
+    for (const id of ids) {
+      const n = g.byId.get(id); if (!n) continue;
+      const rx = n.level === 4 ? (n.cardW ? n.cardW / 2 + 12 : 18) : 52;
+      const ry = n.level === 4 ? (n.cardH ? n.cardH / 2 + 14 : 18) : 44;
+      x0 = Math.min(x0, n.x - rx); y0 = Math.min(y0, n.y - ry); x1 = Math.max(x1, n.x + rx); y1 = Math.max(y1, n.y + ry);
+    }
+    if (!isFinite(x0)) {
+      if (g.bounds) { x0 = g.bounds.x0 - 28; y0 = g.bounds.y0 - 28; x1 = g.bounds.x1 + 28; y1 = g.bounds.y1 + 28; }
+      else { const o = g.outer + 30; x0 = y0 = -o; x1 = y1 = o; }
+    }
+    const r = R(), s = clamp(Math.min((r.w * pad) / Math.max(1, x1 - x0), (r.h * pad) / Math.max(1, y1 - y0)), 0.05, max);
     return { x: (x0 + x1) / 2, y: (y0 + y1) / 2, s };
   }
   const subtree = (n, out = []) => { out.push(n.id); n.children.forEach((c) => subtree(c, out)); return out; };
@@ -269,13 +314,14 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
   function focus(id, ms) {
     const n = g.byId.get(id) ?? g.root; focusId = n.id;
     if (n.level === 4) {
-      const s = Math.max(cam.s, 2.6);
+      const targetS = layoutMode === "radial" ? (leafImage ? 3.2 : 2.6) : 1.55;
+      const s = Math.max(cam.s, targetS);
       return flyTo({ x: n.x, y: n.y, s }, ms);
     }
-    flyTo(boxOf(n.level === 0 ? [] : subtree(n), 0.9, n.level === 3 ? 4 : 2.4), ms);
+    flyTo(boxOf(n.level === 0 ? [] : subtree(n), 0.9, n.level === 3 ? 3.4 : 2.2), ms);
   }
   const flyToIds = (ids, ms) => { focusId = "root"; flyTo(boxOf(ids, 0.84, 3.2), ms); };
-  const fitAll = (ms = 1) => { focusId = "root"; flyTo(boxOf([], 0.95), ms); };
+  const fitAll = (ms = 1) => { focusId = "root"; flyTo(boxOf([], layoutMode === "radial" ? 0.95 : 0.92), ms); };
 
   // --- gestures -----------------------------------------------------------------------------
   const pts = new Map(); let pan = null, pinch = null, moved = false, lastTap = 0, samples = [];
@@ -289,33 +335,52 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
   // a crosshair at 1/m of the finger's speed and a lens 100 px above the finger (clear of the press ring) shows that neighbourhood m times
   // larger (m spreads the dots to >= 12 px apart). The item auditioned is the one nearest the crosshair, the one
   // drawn under the lens's centre: what you see in the lens is what you hear.
-  const LENS_R = 54, LENS_UP = 100;
+  const LENS_R = leafImage ? 62 : 54, LENS_UP = leafImage ? 108 : 100;
   let loupe = null;
   const leafNear = (w, rad) => { let best = null, bd = rad; for (const n of g.byId.values()) if (n.level === 4 && (n.al ?? 1) > 0.5) { const d = Math.hypot(n.x - w.x, n.y - w.y); if (d < bd) { bd = d; best = n; } } return best; };
   const openLoupe = (p) => {
     const w = toWorld(p.x, p.y), near = [];
-    for (const n of g.byId.values()) if (n.level === 4 && Math.abs(n.x - w.x) < 40 / cam.s && Math.abs(n.y - w.y) < 40 / cam.s) near.push(n);
+    for (const n of g.byId.values()) if (n.level === 4 && Math.abs(n.x - w.x) < 90 / cam.s && Math.abs(n.y - w.y) < 90 / cam.s) near.push(n);
     let nn = Infinity; for (const a of near) for (const b of near) if (a !== b) nn = Math.min(nn, Math.hypot(a.x - b.x, a.y - b.y));
-    const m = clamp(12 / ((Number.isFinite(nn) ? nn : 99) * cam.s), 1, 10);
-    if (m < 1.5) return null; // already roomy (zoomed in): the plain hold is precise enough
+    const targetSep = leafImage ? 28 : 12;
+    const m = clamp(targetSep / ((Number.isFinite(nn) ? nn : 99) * cam.s), 1, 10);
+    if (m < (leafImage ? 1.25 : 1.5)) return null; // already roomy (zoomed in): the plain hold is precise enough
     return { m, p0: p, w0: w, w, p };
   };
-  const loupeAt = () => { const r = R(); return { x: clamp(loupe.p.x, r.x + LENS_R + 4, r.x + r.w - LENS_R - 4), y: Math.max(r.y + LENS_R + 4, loupe.p.y - LENS_UP) }; };
-  function drawLoupe() {
+  const loupeAt = () => { const r = R(); return { x: clamp(loupe.p.x, r.x + LENS_R + 6, r.x + r.w - LENS_R - 6), y: Math.max(r.y + LENS_R + 6, loupe.p.y - LENS_UP) }; };
+  function drawLoupe(now) {
     if (!loupe) return; const L = loupeAt(), k = cam.s * loupe.m, c = ctx, P = pal();
     c.save(); c.setTransform(dpr, 0, 0, dpr, 0, 0); c.globalAlpha = 1;
-    c.beginPath(); c.arc(L.x, L.y, LENS_R, 0, TAU); c.fillStyle = P.bg; c.shadowColor = "rgba(0,0,0,.45)"; c.shadowBlur = 18; c.fill(); c.shadowBlur = 0;
+    c.beginPath(); c.arc(L.x, L.y, LENS_R, 0, TAU); c.fillStyle = P.bg; c.shadowColor = "rgba(0,0,0,.52)"; c.shadowBlur = 22; c.fill(); c.shadowBlur = 0;
     c.save(); c.clip();
-    const reach = (LENS_R + 6) / k, cur = loupe.n;
+    const reach = (LENS_R + 24) / k, cur = loupe.n;
     for (const n of g.byId.values()) {
       if (n.level !== 4 || Math.abs(n.x - loupe.w.x) > reach || Math.abs(n.y - loupe.w.y) > reach) continue;
       const x = L.x + (n.x - loupe.w.x) * k, y = L.y + (n.y - loupe.w.y) * k;
-      c.globalAlpha = (n.al ?? 1) > 0.5 ? 1 : 0.25; c.fillStyle = col(n.top); c.beginPath(); c.arc(x, y, n === cur ? 6 : 4, 0, TAU); c.fill();
-      if (n === cur) { c.globalAlpha = 1; c.strokeStyle = P.ink; c.lineWidth = 1.6; c.beginPath(); c.arc(x, y, 9.5, 0, TAU); c.stroke(); }
+      const img = leafImage?.(n.t, 96, now);
+      if (img) {
+        const cw = (n === cur ? 36 : 22), ch = cw * 1.25, rad = 4;
+        c.globalAlpha = (n.al ?? 1) > 0.5 ? (n === cur ? 1 : 0.78) : 0.22;
+        c.save(); c.beginPath(); c.roundRect(x - cw / 2, y - ch / 2, cw, ch, rad); c.clip();
+        c.drawImage(img, x - cw / 2, y - ch / 2, cw, ch); c.restore();
+        c.strokeStyle = n === cur ? colN(n) : P.line; c.lineWidth = n === cur ? 2 : 0.8;
+        c.beginPath(); c.roundRect(x - cw / 2, y - ch / 2, cw, ch, rad); c.stroke();
+      } else {
+        c.globalAlpha = (n.al ?? 1) > 0.5 ? 1 : 0.25; c.fillStyle = col(n.top); c.beginPath(); c.arc(x, y, n === cur ? 6 : 4, 0, TAU); c.fill();
+        if (n === cur) { c.globalAlpha = 1; c.strokeStyle = P.ink; c.lineWidth = 1.6; c.beginPath(); c.arc(x, y, 9.5, 0, TAU); c.stroke(); }
+      }
     }
     c.restore();
     c.globalAlpha = 0.5; c.strokeStyle = P.ink; c.lineWidth = 1; c.beginPath(); c.moveTo(L.x - 5, L.y); c.lineTo(L.x + 5, L.y); c.moveTo(L.x, L.y - 5); c.lineTo(L.x, L.y + 5); c.stroke();
-    c.globalAlpha = 0.9; c.lineWidth = 1.5; c.strokeStyle = cur ? col(cur.top) : P.mute; c.beginPath(); c.arc(L.x, L.y, LENS_R, 0, TAU); c.stroke();
+    c.globalAlpha = 0.92; c.lineWidth = 1.8; c.strokeStyle = cur ? colN(cur) : P.mute; c.beginPath(); c.arc(L.x, L.y, LENS_R, 0, TAU); c.stroke();
+    if (cur && leafImage) {
+      const cap1 = cur.name.length > 24 ? cur.name.slice(0, 23) + "…" : cur.name;
+      c.font = "italic 13px 'Instrument Serif', serif";
+      const tw = c.measureText(cap1).width + 16, th = 22, px = clamp(L.x - tw / 2, 8, W - tw - 8), py = L.y + LENS_R + 6;
+      c.globalAlpha = 0.96; c.fillStyle = P.panel; c.strokeStyle = colN(cur); c.lineWidth = 1;
+      c.beginPath(); c.roundRect(px, py, tw, th, 11); c.fill(); c.stroke();
+      c.fillStyle = P.ink; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText(cap1, px + tw / 2, py + th / 2 + 0.5);
+    }
     c.restore();
   }
   // Zoom detents: a tick each time the zoom crosses into the next ring's level of detail.
@@ -333,12 +398,13 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
   const toWorld = (sx, sy) => { const { cx, cy } = centre(); return { x: (sx - cx) / cam.s + cam.x, y: (sy - cy) / cam.s + cam.y }; };
   const local = (e) => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
   canvas.addEventListener("pointerdown", (e) => {
-    canvas.setPointerCapture(e.pointerId); pts.set(e.pointerId, local(e)); tween = null; vel = null;
+    try { canvas.setPointerCapture(e.pointerId); } catch {}
+    pts.set(e.pointerId, local(e)); tween = null; vel = null;
     if (pts.size === 1) { const p = local(e); pan = { p, cam: { ...cam } }; moved = false; samples = [{ t: performance.now(), ...p }];
       if (onDown && pts.size === 1) onDown(hit(p.x, p.y)); // contact: the app can start fetching what's under the finger
       if (onHold) { hold = { lx: p.x, ly: p.y, cx: e.clientX, cy: e.clientY, p0: e.pressure, on: false, armed: false }; hold.a = setTimeout(() => { if (hold && !hold.on) { hold.armed = true; onHold("arm", hit(hold.lx, hold.ly), hold.cx, hold.cy); } }, 110); hold.t = setTimeout(fireHold, HOLD_MS); } }
     if (pts.size === 2) { dropHold(); det = DET.filter((x) => cam.s >= x).length; const [a, b] = [...pts.values()]; const m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), s: cam.s, w: toWorld(m.x, m.y) }; pan = null; moved = true; }
-  });
+  }, sig);
   canvas.addEventListener("pointermove", (e) => {
     if (!pts.has(e.pointerId)) return;
     pts.set(e.pointerId, local(e));
@@ -360,7 +426,7 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
       samples.push({ t: performance.now(), ...p }); if (samples.length > 6) samples.shift();
       kick(); onCamera?.();
     }
-  });
+  }, sig);
   const end = (e) => {
     if (!pts.has(e.pointerId)) return;
     const p = local(e); pts.delete(e.pointerId);
@@ -377,34 +443,56 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
         const w = toWorld(p.x, p.y); lastTap = 0;
         const s = clamp(cam.s * 2.2, 0.05, 12), { cx, cy } = centre();
         flyTo({ x: w.x - (p.x - cx) / s, y: w.y - (p.y - cy) / s, s }, 420);
-      } else { lastTap = now; const k = onLayer && ringAt(p.x, p.y); if (k) onLayer(k); else onTap?.(hit(p.x, p.y)); }
+      } else { lastTap = now; const k = onLayer && ringAt(p.x, p.y); if (k) onLayer(k); else { const h = hit(p.x, p.y); if (e.shiftKey && onSecondaryTap && h) onSecondaryTap(h, e); else onTap?.(h); } }
     }
     pan = null;
   };
-  canvas.addEventListener("pointerup", end); canvas.addEventListener("pointercancel", end);
+  canvas.addEventListener("pointerup", end, sig); canvas.addEventListener("pointercancel", end, sig);
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault(); tween = null; vel = null;
     const p = local(e), w = toWorld(p.x, p.y), { cx, cy } = centre();
     cam.s = clamp(cam.s * Math.exp(-e.deltaY * 0.0016), 0.05, 12);
     cam.x = w.x - (p.x - cx) / cam.s; cam.y = w.y - (p.y - cy) / cam.s; detent(); kick(); onCamera?.();
-  }, { passive: false });
-  canvas.addEventListener("contextmenu", (e) => e.preventDefault()); // a long press is ours, not the browser's
+  }, { passive: false, ...(sig ?? {}) });
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault(), sig); // a long press is ours, not the browser's
 
   function hit(sx, sy) {
-    for (const g of tags) if (sx >= g.l && sx <= g.r && sy >= g.t && sy <= g.b) return g.n; // names first: they are what you aim at
+    for (const g of tags) if (!g.edge && sx >= g.l && sx <= g.r && sy >= g.t && sy <= g.b) return g.n; // on-screen group names first
     const w = toWorld(sx, sy); let best = null, bd = Infinity;
     for (const n of g.byId.values()) {
       if (n.level === 0 || (n.al ?? 1) < 0.2) continue;
-      const rad = n.level === 4 ? Math.max(DOT + 4, 14 / cam.s) : (n.level === 1 ? 30 : n.level === 2 ? 18 : 14) / Math.min(cam.s, 1.4);
+      if (n.level === 4 && n.cardW && n.cardH) {
+        const hw = Math.max(n.cardW / 2, 12 / cam.s), hh = Math.max(n.cardH / 2, 12 / cam.s);
+        if (Math.abs(w.x - n.x) <= hw && Math.abs(w.y - n.y) <= hh) {
+          const d = Math.hypot((w.x - n.x) / hw, (w.y - n.y) / hh);
+          if (d < bd) { bd = d; best = n; }
+        }
+        continue;
+      }
+      const rad = n.level === 4 ? Math.max((leafImage ? CARD_CFG.radialW * 0.65 : DOT) + 4, 14 / cam.s) : (leafImage ? (n.level === 1 ? 34 : n.level === 2 ? 22 : 16) : (n.level === 1 ? 30 : n.level === 2 ? 18 : 14)) / Math.min(cam.s, 1.4);
       const d = Math.hypot(n.x - w.x, n.y - w.y);
       if (d < rad && d / rad < bd) { bd = d / rad; best = n; }
     }
-    return best;
+    if (best) return best;
+    for (const g of tags) if (g.edge && sx >= g.l && sx <= g.r && sy >= g.t && sy <= g.b) return g.n; // off-screen compass tags never steal taps from visible dots
+    return null;
   }
 
   // --- render -------------------------------------------------------------------------------
   let lastFit = 0; const tags = [];
-  function kick() { if (!raf) raf = requestAnimationFrame(frame); }
+  function kick() { if (!destroyed && !raf) raf = requestAnimationFrame(frame); }
+  function redraw() { if (destroyed) return; gen++; kick(); }
+  function destroy() {
+    if (destroyed) return;
+    destroyed = true;
+    dropHold();
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    ro.disconnect();
+    ac?.abort();
+    pts.clear();
+    glow = null; lit = null; tween = null; vel = null; motion = false;
+    fly?.remove(); glc?.remove();
+  }
   function frame(now) {
     raf = 0;
     const dt = clamp(now - last, 0, 64); last = now; // rAF timestamps can predate performance.now() at kick time
@@ -433,6 +521,9 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
     const lk = links ? clamp((now - links.t0) / (reduced ? 1 : 650), 0, 1) : 1;
     if (lk < 1) busy = true;
     linkK = easeIO(lk);
+    const ck = crossLinks ? clamp((now - crossLinks.t0) / (reduced ? 1 : 520), 0, 1) : 1;
+    if (ck < 1) busy = true;
+    crossK = easeIO(ck);
     if (form) {
       const t = form.on ? 1 : 0; form.k += (t - form.k) * (reduced ? 1 : 1 - Math.exp(-dt / 420));
       if (Math.abs(t - form.k) < 0.002) form.k = t; else busy = true;
@@ -452,8 +543,13 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
     if (fly && !gp && poses && settled && flyOn && (step = !step)) { kick(); return; } // (the GPU path needs no skipping)
     place(bt);
     draw(now, bt, busy, settled);
-    if (busy || glow || restLive() || (playing && (!playing.paused || playing.loading)) || performance.now() - landT < 460) kick();
+    if (busy || glow || restLive() || (playing && (!playing.paused || playing.loading)) || performance.now() - landT < 460 || hasLiveAnim()) kick();
   }
+  const hasLiveAnim = () => {
+    if (!animatedItem || !motion || reduced || !leafImage) return false;
+    const f = g.byId.get(focusId), h = g.byId.get(hoverId);
+    return (f?.level === 4 && animatedItem(f.t)) || (h?.level === 4 && animatedItem(h.t));
+  };
 
   function dancePoses(dm, dts) {
     const b = playing?.beat?.(); if (!b) return null;
@@ -514,27 +610,47 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
   }
 
   function draw(now, bt, busy, settled) {
-    const key = [cam.x, cam.y, cam.s, W, H, dpr, gen, focusId, hoverId].join("|");
+    const animTick = hasLiveAnim() ? Math.floor(now / 64) : 0;
+    const key = [cam.x, cam.y, cam.s, W, H, dpr, gen, focusId, hoverId, layoutMode, animTick].join("|");
     // Moving frames draw straight to the screen (caching them would raster twice); once settled the
     // static layer is cached and later frames (playback pulse) only blit it.
-    if (fly && poses && settled) { // a TV dancing: the still skeleton (glow, bands, edges, nodes, labels) stays put; only the items redraw (QN85B: the skeleton was ~60 of 70 ms a frame)
-      if (key + "|base" !== layerKey) { const pz = poses; poses = null; ctx = screen; drawStatic(bt, "base"); poses = pz; layerKey = key + "|base"; }
+    if (fly && poses && settled && layoutMode === "radial") { // a TV dancing: the still skeleton (glow, bands, edges, nodes, labels) stays put; only the items redraw (QN85B: the skeleton was ~60 of 70 ms a frame)
+      if (key + "|base" !== layerKey) { const pz = poses; poses = null; ctx = screen; drawStatic(bt, "base", now); poses = pz; layerKey = key + "|base"; }
       ctx = fctx; fctx.setTransform(1, 0, 0, 1, 0, 0); fctx.clearRect(0, 0, fly.width, fly.height); flyOn = true;
-      drawStatic(bt, "dots"); if (fe < 0.05) drawOverlay(bt); drawLoupe();
+      drawStatic(bt, "dots", now); if (fe < 0.05) drawOverlay(bt, now); drawLoupe(now);
       ctx = screen; return;
     }
     if (flyOn) { fctx.setTransform(1, 0, 0, 1, 0, 0); fctx.clearRect(0, 0, fly.width, fly.height); flyOn = false; gp?.clear(); }
-    if (busy) { ctx = screen; drawStatic(bt); layerKey = ""; }
+    if (busy || animTick) { ctx = screen; drawStatic(bt, "all", now); layerKey = ""; }
     else {
-      if (key !== layerKey) { ctx = lctx; drawStatic(bt); ctx = screen; layerKey = key; }
+      if (key !== layerKey) { ctx = lctx; drawStatic(bt, "all", now); ctx = screen; layerKey = key; }
       screen.setTransform(1, 0, 0, 1, 0, 0); screen.globalAlpha = 1; if (backdrop) screen.clearRect(0, 0, canvas.width, canvas.height); screen.drawImage(layer, 0, 0);
     }
-    if (fe < 0.05) drawOverlay(bt); // the beat ring and pills would sit on the code
-    drawLoupe();
+    if (fe < 0.05) drawOverlay(bt, now); // the beat ring and pills would sit on the code
+    drawLoupe(now);
   }
-  const grow = (bt, lvl) => clamp(easeOutBack(clamp((bt - lvl * 0.11) / 0.75, 0, 1)), 0, 1.2);
+  const grow = (bt, lvl) => (layoutMode === "radial" ? clamp(easeOutBack(clamp((bt - lvl * 0.11) / 0.75, 0, 1)), 0, 1.2) : 1);
 
-  function drawStatic(bt, part = "all") { // part: "base" (everything but the items), "dots" (only the items) or "all"
+  // Draw one structural edge in the active layout's curve grammar (radial cubic, vertical S-curve, or horizontal rail).
+  function strokeEdge(p, n, X, Y) {
+    const px = X(p), py = Y(p), nx = X(n), ny = Y(n);
+    ctx.beginPath();
+    if (layoutMode === "tree") {
+      const my = (py + ny) / 2;
+      ctx.moveTo(px, py); ctx.bezierCurveTo(px, my, nx, my, nx, ny);
+    } else if (layoutMode === "wall") {
+      const mx = (px + nx) / 2;
+      ctx.moveTo(px, py); ctx.bezierCurveTo(mx, py, mx, ny, nx, ny);
+    } else if (p.level === 0) {
+      ctx.moveTo(0, 0); ctx.lineTo(nx, ny);
+    } else {
+      const rm = (Math.hypot(px, py) + Math.hypot(nx, ny)) / 2;
+      ctx.moveTo(px, py); ctx.bezierCurveTo(Math.cos(p.va) * rm, Math.sin(p.va) * rm, Math.cos(n.va) * rm, Math.sin(n.va) * rm, nx, ny);
+    }
+    ctx.stroke();
+  }
+
+  function drawStatic(bt, part = "all", now = performance.now()) { // part: "base" (everything but the items), "dots" (only the items) or "all"
     const P = pal(), { cx, cy } = centre(), s = cam.s;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.globalAlpha = 1;
     if (part !== "dots") {
@@ -543,7 +659,7 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
     // Soft vignette glow behind the ring.
     const gx = cx - cam.x * s, gy = cy - cam.y * s, gr = Math.max(60, g.outer * s * 1.05);
     const grad = ctx.createRadialGradient(gx, gy, 0, gx, gy, gr);
-    grad.addColorStop(0, theme === "dark" ? "rgba(95,211,220,.06)" : "rgba(47,111,214,.05)"); grad.addColorStop(1, "rgba(0,0,0,0)");
+    grad.addColorStop(0, theme === "dark" ? "rgba(95,211,220,.055)" : "rgba(47,111,214,.045)"); grad.addColorStop(1, "rgba(0,0,0,0)");
     ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
     }
     const F = fe ? formGeom() : null, fo = 1 - fe; // fo: everything that isn't the code fades out
@@ -552,38 +668,81 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
     // se: the zoom this view would be on a ring of Sound Atlas's size (LOOK_R). Hubs, edges and inner labels are sized
     // and revealed by it, so a small atlas at its overview reads like Sound Atlas at its overview (thin arms, pin-head
     // hubs, group names only) and its inner structure opens up as you zoom, at the same share of the ring on screen.
-    const se = s * g.R4 / LOOK_R, ws = se / s; // ws: screen size at se -> world units at the real zoom
+    const se = layoutMode === "radial" ? s * g.R4 / LOOK_R : s * 0.95, ws = se / s; // ws: screen size at se -> world units at the real zoom
     const X = (n) => n.vx, Y = (n) => n.vy;
-    const vx0 = cam.x - cx / s - 40, vx1 = cam.x + (W - cx) / s + 40, vy0 = cam.y - cy / s - 40, vy1 = cam.y + (H - cy) / s + 40;
+    const vx0 = cam.x - cx / s - 90, vx1 = cam.x + (W - cx) / s + 90, vy0 = cam.y - cy / s - 90, vy1 = cam.y + (H - cy) / s + 90;
+    const focusLin = new Set(); for (let n = g.byId.get(focusId); n && n.level > 0; n = n.parent) focusLin.add(n.id);
+    const hoverLin = new Set(); for (let n = g.byId.get(hoverId); n && n.level > 0; n = n.parent) hoverLin.add(n.id);
+    const wallFocus = layoutMode === "wall" && (hoverId || (focusId && focusId !== "root") || dissectIds.size > 0);
+
     if (part !== "dots") {
-    // Style bands: a tinted annular sector under each style's items.
-    const inner = g.R4 + 6, outer = g.outer + 2;
-    for (const st of g.styles) {
-      const a = (st.al ?? 1) * gr4(3) * fo; if (a < 0.02) continue;
-      ctx.globalAlpha = a * (st.id === focusId || st.id === hoverId ? 0.22 : 0.09);
-      ctx.fillStyle = colN(st);
-      const sp = st.step ?? g.step, b0 = angOf(st.top, st.a0 - sp * 0.6), b1 = angOf(st.top, st.a1 + sp * 0.6), bk = kOf(st.top) * gr4(4);
-      ctx.beginPath(); ctx.arc(0, 0, outer * bk, b0, b1); ctx.arc(0, 0, inner * bk, b1, b0, true); ctx.closePath(); ctx.fill();
+    // Style bands: tinted annular sectors in radial mode, or Iris horizontal tier guides in tree mode.
+    if (layoutMode === "radial") {
+      const inner = g.R4 + 6, outer = g.outer + 2;
+      for (const st of g.styles) {
+        const a = (st.al ?? 1) * gr4(3) * fo; if (a < 0.02) continue;
+        ctx.globalAlpha = a * (st.id === focusId || st.id === hoverId ? 0.22 : 0.09);
+        ctx.fillStyle = colN(st);
+        const sp = st.step ?? g.step, b0 = angOf(st.top, st.a0 - sp * 0.6), b1 = angOf(st.top, st.a1 + sp * 0.6), bk = kOf(st.top) * gr4(4);
+        ctx.beginPath(); ctx.arc(0, 0, outer * bk, b0, b1); ctx.arc(0, 0, inner * bk, b1, b0, true); ctx.closePath(); ctx.fill();
+      }
+    } else if (layoutMode === "tree" && g.bands) {
+      ctx.lineWidth = 1 / Math.max(s, 0.3); ctx.strokeStyle = P.line;
+      for (const b of g.bands) {
+        ctx.globalAlpha = 0.45 * fo;
+        ctx.beginPath(); ctx.moveTo(g.bounds.x0 - 20, b.y); ctx.lineTo(g.bounds.x1 + 20, b.y); ctx.stroke();
+      }
     }
-    // Edges.
+    // Structural edges (and leaf silk threads in tree/wall modes).
     ctx.lineCap = "round";
     for (const n of g.byId.values()) {
-      if (n.level === 0 || n.level === 4) continue;
-      const p = n.parent, a = Math.min(n.al ?? 1, p.al ?? 1) * fo; if (a < 0.02) continue;
-      ctx.globalAlpha = a * (p.level === 0 ? 0.28 : 0.6); ctx.strokeStyle = colN(n); ctx.lineWidth = ((a > 0.5 && lit ? 2 : 1.2) / Math.max(se, 0.35)) * ws;
-      ctx.beginPath();
-      if (p.level === 0) { ctx.moveTo(0, 0); ctx.lineTo(X(n), Y(n)); }
-      else { const rm = (Math.hypot(X(p), Y(p)) + Math.hypot(X(n), Y(n))) / 2; ctx.moveTo(X(p), Y(p)); ctx.bezierCurveTo(Math.cos(p.va) * rm, Math.sin(p.va) * rm, Math.cos(n.va) * rm, Math.sin(n.va) * rm, X(n), Y(n)); }
-      ctx.stroke();
+      if (n.level === 0) continue;
+      if (n.level === 4 && layoutMode === "radial") continue;
+      const p = n.parent;
+      if (layoutMode !== "radial" && p.level === 0) continue; // tree/wall start cleanly at level 01
+      const a = Math.min(n.al ?? 1, p.al ?? 1) * fo; if (a < 0.02) continue;
+      const hot = focusLin.has(n.id) || hoverLin.has(n.id) || dissectIds.has(n.id);
+      if (n.level === 4) {
+        const baseA = layoutMode === "wall" ? (hot ? 0.85 : wallFocus ? 0.03 : 0.09) : (hot ? 0.88 : (lit || dissectIds.size) ? 0.14 : 0.28);
+        ctx.globalAlpha = a * baseA;
+        ctx.strokeStyle = colN(n);
+        ctx.lineWidth = ((hot ? 2.1 : 1.0) / Math.max(s, 0.4));
+        strokeEdge(p, n, X, Y);
+        continue;
+      }
+      const baseA = layoutMode === "wall" ? (hot ? 0.85 : 0.16) : (p.level === 0 ? 0.28 : hot ? 0.9 : 0.55);
+      ctx.globalAlpha = a * baseA; ctx.strokeStyle = colN(n);
+      ctx.lineWidth = ((hot || (a > 0.5 && lit) ? 2.2 : 1.2) / Math.max(se, 0.35)) * ws;
+      strokeEdge(p, n, X, Y);
     }
-    // Sounds-like links: chords bent toward the centre, so cross-group neighbours visibly span the ring.
+    // Cross-cutting silk threads: cross-operation domains/variables, multi-technique reverse traces, and dissection links.
+    if (crossLinks?.list?.length) {
+      ctx.save(); ctx.lineCap = "round";
+      for (const e of crossLinks.list) {
+        const aNode = g.byId.get(e.from), bNode = g.byId.get(e.to); if (!aNode || !bNode) continue;
+        const x0 = X(aNode), y0 = Y(aNode), x1 = X(bNode), y1 = Y(bNode);
+        let bx, by;
+        if (layoutMode === "radial") { bx = (x0 + x1) * 0.28; by = (y0 + y1) * 0.28; }
+        else if (layoutMode === "tree") { bx = (x0 + x1) / 2; by = Math.min(y0, y1) + (Math.abs(y1 - y0) * 0.45); }
+        else { bx = (x0 + x1) / 2; by = (y0 + y1) / 2 - 28; }
+        const k = crossK, ax = x0 + (bx - x0) * k, ay = y0 + (by - y0) * k, cx2 = bx + (x1 - bx) * k, cy2 = by + (y1 - by) * k;
+        ctx.globalAlpha = (e.alpha ?? 0.72) * fo;
+        ctx.strokeStyle = e.color ?? (e.shared ? P.gold : colN(bNode));
+        ctx.lineWidth = ((e.w ?? 1.5) / Math.max(s, 0.35));
+        ctx.setLineDash(e.dashed ? [5 / Math.max(s, 0.35), 4 / Math.max(s, 0.35)] : []);
+        ctx.beginPath(); ctx.moveTo(x0, y0); ctx.quadraticCurveTo(ax, ay, ax + (cx2 - ax) * k, ay + (cy2 - ay) * k); ctx.stroke();
+      }
+      ctx.restore();
+    }
+    // Sounds-like / Similar links: chords bent toward the centre, so cross-group neighbours visibly span the ring.
     const ln = links && g.byId.get(links.from);
     if (ln) {
       const x0 = X(ln), y0 = Y(ln);
       for (const { id, w } of links.list) {
         const m = g.byId.get(id); if (!m) continue;
         // Far ends hold at rest while the map dances (two dancing endpoints made the arcs the loudest motion on screen).
-        const x1 = poses && m.px != null ? m.px : X(m), y1 = poses && m.py != null ? m.py : Y(m), bx = (x0 + x1) * 0.22, by = (y0 + y1) * 0.22; // control point pulled to the hub
+        const x1 = poses && m.px != null ? m.px : X(m), y1 = poses && m.py != null ? m.py : Y(m);
+        const bx = layoutMode === "radial" ? (x0 + x1) * 0.22 : (x0 + x1) * 0.5, by = layoutMode === "radial" ? (y0 + y1) * 0.22 : (y0 + y1) * 0.5 - 40;
         // de Casteljau split at linkK draws the arc in from the source.
         const k = linkK, ax = x0 + (bx - x0) * k, ay = y0 + (by - y0) * k, cx2 = bx + (x1 - bx) * k, cy2 = by + (y1 - by) * k;
         ctx.globalAlpha = (0.25 + 0.6 * w) * fo * (1 - 0.6 * danceK); ctx.strokeStyle = (lens && lens(m.t)) || colN(m); ctx.lineWidth = (1 + 1.6 * w) / Math.max(s, 0.35);
@@ -592,7 +751,50 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
     }
     }
     if (part !== "base") {
-    // Tracks. Dim ones are grey; lit ones carry their group colour (or the lens colour).
+    // Leaves: dots when zoomed far out (or when no leafImage), crisp rounded visual specimen/bookmark cards up close or in tree/wall modes!
+    const useCards = !!leafImage && !F && (layoutMode !== "radial" || CARD_CFG.radialW * s >= 7.5);
+    if (useCards) {
+      const draws = [];
+      for (const n of g.leaves) {
+        const x = n.vx, y = n.vy; if (x < vx0 || x > vx1 || y < vy0 || y > vy1) continue;
+        const a0 = n.al ?? 1; if (a0 < 0.02) continue;
+        const isSel = n.id === focusId, isHov = n.id === hoverId, isDx = dissectIds.has(n.id);
+        const dimWall = wallFocus && !isSel && !isHov && !isDx && !focusLin.has(n.parent?.id);
+        const a = dimWall ? Math.min(a0, 0.22) : a0;
+        const cw = n.cardW ?? CARD_CFG.radialW, ch = n.cardH ?? CARD_CFG.radialH;
+        const lift = isSel || isHov || isDx ? 1.12 : 1;
+        draws.push({ n, x, y, a, cw: cw * lift, ch: ch * lift, prio: isSel ? 3 : isDx ? 2 : isHov ? 2 : 0 });
+      }
+      draws.sort((a, b) => a.prio - b.prio);
+      const px = 1 / Math.max(s, 0.35);
+      for (const { n, x, y, a, cw, ch, prio } of draws) {
+        const isSel = n.id === focusId, isHov = n.id === hoverId, isDx = dissectIds.has(n.id), c = (lens && lens(n.t)) || colN(n);
+        const img = leafImage(n.t, Math.round(cw * s * dpr), now);
+        const rad = Math.min(cw, ch) * 0.09;
+        ctx.globalAlpha = a;
+        if (prio > 0) { ctx.save(); ctx.shadowColor = "rgba(0,0,0,.45)"; ctx.shadowBlur = 16; }
+        if (img) {
+          ctx.save(); ctx.beginPath(); ctx.roundRect(x - cw / 2, y - ch / 2, cw, ch, rad); ctx.clip();
+          ctx.drawImage(img, x - cw / 2, y - ch / 2, cw, ch);
+          ctx.restore();
+        } else {
+          ctx.fillStyle = c; ctx.beginPath(); ctx.roundRect(x - cw / 2, y - ch / 2, cw, ch, rad); ctx.fill();
+        }
+        if (prio > 0) ctx.restore();
+        ctx.globalAlpha = isSel || isDx || isHov ? 1 : a * 0.72;
+        ctx.strokeStyle = isDx ? P.gold : (isSel || isHov) ? c : (big(n.t) ? P.gold : P.line);
+        ctx.lineWidth = (isSel || isDx ? 2.4 : isHov ? 1.8 : big(n.t) ? 1.4 : 0.8) * px;
+        ctx.beginPath(); ctx.roundRect(x - cw / 2, y - ch / 2, cw, ch, rad); ctx.stroke();
+        if (isDx) {
+          const idx = [...dissectIds].indexOf(n.id) + 1, br = 7.5 * px, bx = x + cw / 2 - br * 0.4, by = y - ch / 2 + br * 0.4;
+          ctx.globalAlpha = 1; ctx.fillStyle = P.gold; ctx.beginPath(); ctx.arc(bx, by, br, 0, TAU); ctx.fill();
+          ctx.fillStyle = "#0d1112"; ctx.font = `700 ${(9 * px).toFixed(1)}px 'IBM Plex Mono', monospace`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+          ctx.fillText(String(idx), bx, by + 0.5 * px);
+        }
+      }
+      ctx.globalAlpha = 1;
+    } else {
+    // Tracks/dots. Dim ones are grey; lit ones carry their group colour (or the lens colour).
     const g4 = gr4(4);
     // Batched: one path per colour and alpha step instead of a fill per dot (~1.8k dots).
     let buckets = new Map(), rings = [];
@@ -606,12 +808,12 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
       const x = n.vx, y = n.vy; if (x < vx0 || x > vx1 || y < vy0 || y > vy1) continue;
       const a0 = n.al ?? 1, fm = F && n.fm, a = !F ? a0 : fm ? a0 + (1 - a0) * fe : a0 * fo; if (a < 0.02) continue;
       const on = a > 0.5;
-      let r = (on && big(n.t) ? DOT * 1.25 : DOT) * (0.6 + 0.4 * a) * n.vr;
+      let r = (on && (big(n.t) || dissectIds.has(n.id)) ? DOT * 1.35 : DOT) * (0.6 + 0.4 * a) * n.vr;
       // QR modules glow in their group colour on the dark ground (an inverted code: light modules, no plate). Data dots
       // ripple out from the centre as they land, then hold still (a per-frame ripple redraws the whole map: 40 ms frames on the QN85B); finder dots melt into the drawn finder eyes (drawFinders).
       if (fm) { if (fm[2]) r *= 1 - fe; else r += (F.r * (0.8 + 0.2 * Math.sin(F.t - Math.hypot(fm[0] - F.c, fm[1] - F.c) * 0.55)) - r) * fe; }
       // Under a lens, unmeasured items go neutral.
-      const k = (on || fm ? (lens ? lens(n.t) ?? P.mute : colN(n)) : P.dim) + "|" + (fm ? (fm[2] ? Math.round((1 - fe) * 8) / 8 : 1) : on ? Math.round(a * 8) / 8 : 0.55);
+      const k = (on || fm ? (dissectIds.has(n.id) ? P.gold : lens ? lens(n.t) ?? P.mute : colN(n)) : P.dim) + "|" + (fm ? (fm[2] ? Math.round((1 - fe) * 8) / 8 : 1) : on ? Math.round(a * 8) / 8 : 0.55);
       let b = buckets.get(k); if (!b) buckets.set(k, (b = []));
       b.push(x, y, r);
       if (on && !fm && ringed(n.t)) rings.push(x, y, r);
@@ -634,26 +836,50 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
     if (F) drawFinders(F);
     if (rings.length) { ctx.globalAlpha = 0.9; ctx.strokeStyle = P.ink; ctx.lineWidth = 1 / Math.max(s, 0.5); ctx.beginPath(); for (let i = 0; i < rings.length; i += 3) { ctx.moveTo(rings[i] + rings[i + 2], rings[i + 1]); ctx.arc(rings[i], rings[i + 1], rings[i + 2], 0, TAU); } ctx.stroke(); }
     }
+    }
     if (part !== "dots") {
-    // Structural nodes.
+    // Structural nodes (with optional adapter schematic icons!).
     for (const n of g.byId.values()) {
       if (n.level === 4) continue;
+      if (n.level === 0 && layoutMode !== "radial") continue;
       const a = (n.al ?? 1) * clamp(gr4(n.level), 0, 1) * fo; if (a < 0.02) continue;
-      const x = X(n), y = Y(n), c = colN(n), k = Math.max(se, 0.45), sel = n.id === focusId || n.id === hoverId;
+      const x = X(n), y = Y(n), c = colN(n), k = Math.max(se, 0.45), sel = n.id === focusId || n.id === hoverId || dissectShared.has(n.id);
       ctx.globalAlpha = a;
       if (n.level === 0) { ctx.fillStyle = P.ink; ctx.beginPath(); ctx.arc(0, 0, (7 / Math.max(se, 0.6)) * ws, 0, TAU); ctx.fill(); continue; }
-      const r = ((n.level === 1 ? 26 : n.level === 2 ? 11 : 7.5) / Math.min(k, 1.6)) * Math.min(1, 0.55 + se) * ws;
-      ctx.fillStyle = P.bg; ctx.strokeStyle = c; ctx.lineWidth = ((sel ? 3 : 1.8) / Math.min(k, 1.6)) * ws;
+      const baseR = layoutMode === "radial" ? (n.level === 1 ? 26 : n.level === 2 ? 12 : 9.5) : (n.level === 1 ? 28 : n.level === 2 ? 14 : 13);
+      const r = layoutMode === "radial" ? (baseR / Math.min(k, 1.6)) * Math.min(1, 0.55 + se) * ws : baseR;
+      const strokeC = dissectShared.has(n.id) ? P.gold : c;
+      ctx.fillStyle = P.bg; ctx.strokeStyle = strokeC; ctx.lineWidth = layoutMode === "radial" ? ((sel ? 3 : 1.8) / Math.min(k, 1.6)) * ws : (sel ? 2.6 : 1.5) / Math.max(s, 0.5);
       ctx.beginPath();
-      if (n.level === 2) ctx.roundRect(x - r, y - r, r * 2, r * 2, r * 0.55); else ctx.arc(x, y, r, 0, TAU);
+      if (n.level === 2) ctx.roundRect(x - r * 1.15, y - r * 0.88, r * 2.3, r * 1.76, r * 0.48); else ctx.arc(x, y, r, 0, TAU);
       ctx.fill(); ctx.stroke();
-      if (n.level === 1) { ctx.globalAlpha = a * 0.22; ctx.fillStyle = c; ctx.beginPath(); ctx.arc(x, y, r * 0.62, 0, TAU); ctx.fill(); }
+      if (dissectShared.has(n.id)) {
+        ctx.globalAlpha = a * 0.24; ctx.fillStyle = P.gold; ctx.beginPath(); ctx.arc(x, y, r * 1.45, 0, TAU); ctx.fill(); ctx.globalAlpha = a;
+      }
+      if (drawIcon && r * s >= 6) {
+        ctx.save(); ctx.translate(x, y);
+        const drawn = drawIcon(ctx, n, r * 0.6, strokeC, P.ink);
+        ctx.restore();
+        if (!drawn && n.level === 1) { ctx.globalAlpha = a * 0.22; ctx.fillStyle = c; ctx.beginPath(); ctx.arc(x, y, r * 0.58, 0, TAU); ctx.fill(); }
+      } else if (n.level === 1) {
+        ctx.globalAlpha = a * 0.22; ctx.fillStyle = c; ctx.beginPath(); ctx.arc(x, y, r * 0.62, 0, TAU); ctx.fill();
+      }
     }
     // Labels in screen space at a constant size.
     tags.length = 0; const away = [];
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.globalAlpha = 1;
     const sx = (n) => cx + (X(n) - cam.x) * s, sy = (n) => cy + (Y(n) - cam.y) * s;
     ctx.lineJoin = "round"; ctx.textBaseline = "middle";
+    if (layoutMode === "tree" && g.bands) {
+      ctx.font = "500 9px 'IBM Plex Mono', monospace"; ctx.textAlign = "left";
+      for (const b of g.bands) {
+        const by = cy + (b.y - cam.y) * s; if (by < 48 || by > H - 40) continue;
+        ctx.globalAlpha = 0.48 * fo; ctx.fillStyle = P.mute;
+        const dy = b.level === 1 ? -34 : -10;
+        ctx.fillText(`0${b.level} ${String(LV[b.level - 1] ?? "").toUpperCase()}`, 12, by + dy);
+      }
+      ctx.globalAlpha = 1;
+    }
     // Labels never pile up: groups first, then sub-groups, then wedges (the focused branch first within a ring); a
     // label whose box would overlap one already drawn waits until the zoom gives it room. A big atlas never trips
     // this at the zooms its labels appear at; a small one (a few dozen items) does at the overview.
@@ -672,17 +898,35 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
       return l < m ? x + (m - l) : l + w > W - m ? x - (l + w - (W - m)) : x; };
     for (const n of order) {
       const a = (n.al ?? 1) * clamp(gr4(n.level) * 1.2 - 0.2, 0, 1) * fo;
-      const minS = [0, 0, 0.42, 0.95][n.level], fade = clamp((se - minS) / (minS * 0.35 + 0.05), 0, 1);
+      const minS = layoutMode === "radial" ? [0, 0, 0.42, 0.95][n.level] : [0, 0, 0.24, 0.34][n.level];
+      const fade = clamp((se - minS) / (minS * 0.35 + 0.05), 0, 1);
       // group names are the legend (M3): they hold through the dance and, off-screen, pin to the nearest edge as a compass tag
       const k = n.level === 1 ? Math.max(lblK, 0.9) : lblK;
       if (a * fade * k < 0.05) continue;
       let x = sx(n), y = sy(n);
-      if (x < -120 || x > W + 120 || y < -40 || y > H + 40) { if (n.level === 1 && s >= 1.2) away.push(n); continue; }
+      if (x < -120 || x > W + 120 || y < -40 || y > H + 40) { if (n.level === 1 && s >= 1.2 && layoutMode === "radial") away.push(n); continue; }
       ctx.globalAlpha = a * fade * k;
+      if (layoutMode === "tree") {
+        if (n.level === 1) {
+          ctx.font = W < 600 ? "10.5px 'Archivo Black', sans-serif" : "13px 'Archivo Black', sans-serif";
+          let lx = inView(cap(n.name), x, 0), ly = y - 28 * s - 12;
+          ly = settle(cap(n.name), lx, ly, 0, -1);
+          text(cap(n.name), lx, ly, 0, col(n.top), P.bg, n);
+        }
+        else if (n.level === 2) { ctx.font = "600 11.5px 'Instrument Sans', sans-serif"; const ly = y + 14 * s + 11; if (room(n.name, x, ly, 0, 14)) text(n.name, x, ly, 0, P.ink, P.bg, n); }
+        else { ctx.font = "10.5px 'IBM Plex Mono', monospace"; const ly = y + 13 * s + 11; if (room(n.name, x, ly, 0, 13)) text(n.name, x, ly, 0, P.mute, P.bg, n); }
+        continue;
+      }
+      if (layoutMode === "wall") {
+        if (n.level === 1) { ctx.font = "12px 'Archivo Black', sans-serif"; if (room(cap(n.name), x - 24 * s - 8, y, -1, 14)) text(cap(n.name), x - 24 * s - 8, y, -1, col(n.top), P.bg, n); }
+        else if (n.level === 2) { ctx.font = "600 11px 'Instrument Sans', sans-serif"; if (room(n.name, x - 14 * s - 6, y, -1, 13)) text(n.name, x - 14 * s - 6, y, -1, P.ink, P.bg, n); }
+        else { ctx.font = "10px 'IBM Plex Mono', monospace"; if (room(n.name, x - 12 * s - 6, y, -1, 12)) text(n.name, x - 12 * s - 6, y, -1, P.mute, P.bg, n); }
+        continue;
+      }
       const ux = Math.cos(n.va), uy = Math.sin(n.va);
       if (n.level === 1) { ctx.font = "13px 'Archivo Black', sans-serif"; let lx = x + ux * 38 * Math.min(1, 0.55 + se), ly = y + uy * 30 * Math.min(1, 0.55 + se); lx = inView(cap(n.name), lx, ux); ly = settle(cap(n.name), lx, ly, ux, uy); text(cap(n.name), lx, ly, ux, col(n.top), P.bg, n); }
-      else if (n.level === 2) { ctx.font = "600 12px 'Instrument Sans', sans-serif"; if (room(n.name, x + ux * 18, y + uy * 18, ux, 14)) text(n.name, x + ux * 18, y + uy * 18, ux, P.ink, P.bg); }
-      else { ctx.font = "11px 'IBM Plex Mono', monospace"; if (room(n.name, x + ux * 14, y + uy * 14, ux, 13)) text(n.name, x + ux * 14, y + uy * 14, ux, P.mute, P.bg); }
+      else if (n.level === 2) { ctx.font = "600 12px 'Instrument Sans', sans-serif"; if (room(n.name, x + ux * 18, y + uy * 18, ux, 14)) text(n.name, x + ux * 18, y + uy * 18, ux, P.ink, P.bg, n); }
+      else { ctx.font = "11px 'IBM Plex Mono', monospace"; if (room(n.name, x + ux * 14, y + uy * 14, ux, 13)) text(n.name, x + ux * 14, y + uy * 14, ux, P.mute, P.bg, n); }
     }
     // Compass: a group with no item on screen points the way to its nearest item, from the edge of the free map.
     // Hubs all sit near the centre, so aim at items, not hubs; a tag that would overlap a nearer one is dropped.
@@ -694,8 +938,10 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
         const qx = sx(n.b.L), qy = sy(n.b.L); if (qx > r.x && qx < r.x + r.w && qy > r.y && qy < r.y + r.h) continue; // it is on screen already
         const dx = qx - mx, dy = qy - my, k = Math.min((r.w / 2 - 44) / Math.abs(dx || 1e-6), (r.h / 2 - 14) / Math.abs(dy || 1e-6));
         const px = mx + dx * k, py = my + dy * k, lab = (dx < 0 ? "‹ " : "") + cap(n.n.name) + (dx >= 0 ? " ›" : ""), w2 = ctx.measureText(lab).width / 2 + 6;
+        const keep = edgeTagKeep?.();
+        if (keep != null && cap(n.n.name) !== cap(keep)) { if (labelStats) labelStats.dropped++; continue; }
         if (put.some((o) => Math.abs(o.x - px) < o.w + w2 && Math.abs(o.y - py) < 18)) continue;
-        put.push({ x: px, y: py, w: w2 }); ctx.globalAlpha = 0.8; text(lab, px, py, 0, col(n.n.top), P.bg, n.n);
+        put.push({ x: px, y: py, w: w2 }); ctx.globalAlpha = 0.8; text(lab, px, py, 0, col(n.n.top), P.bg, n.n, true);
       }
     }
     }
@@ -712,41 +958,45 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
     kick();
   }
   function drawGlow(P) {
-    const now = performance.now(), G = glow, f = G.f, sm = (x) => x * x * (3 - 2 * x);
+    const now = performance.now(), G = glow, f = g.byId.get("f:" + G.gid) ?? G.f, sm = (x) => x * x * (3 - 2 * x);
     G.k = G.out ? Math.max(0, G.k0 * (1 - (now - G.out) / 480)) : Math.min(1, (now - G.t0) / 320);
     if (G.out && G.k <= 0) { glow = null; return; }
     if (!G.out) G.k0 = G.k;
-    const k = sm(G.k), reach = g.outer + 30, run = reduced ? 1 : clamp((now - G.t0) / 1100, 0, 1), R = reach * (1 - Math.pow(1 - run, 4)) + 1; // a slow ease-out front
+    const ox = layoutMode === "radial" || !f ? 0 : f.vx, oy = layoutMode === "radial" || !f ? 0 : f.vy;
+    const k = sm(G.k), reach = (layoutMode === "radial" ? g.outer : g.outer * 2.1) + 40, run = reduced ? 1 : clamp((now - G.t0) / 1100, 0, 1), R = reach * (1 - Math.pow(1 - run, 4)) + 1; // a slow ease-out front
     const s = cam.s, px = 1 / s, c = f ? colN(f) : P.ink, FE = 90; // FE: the front's feather, world px
     // the rest of the map steps back a little, in screen space
-    ctx.save(); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.globalAlpha = 0.32 * k; ctx.fillStyle = P.bg; ctx.fillRect(0, 0, W, H); ctx.restore();
-    ctx.save(); ctx.globalCompositeOperation = "lighter";
-    // a quiet light at the hub where it starts
-    const hr = 34 * px, hub = ctx.createRadialGradient(0, 0, 0, 0, 0, hr); hub.addColorStop(0, c); hub.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.globalAlpha = k * 0.45; ctx.fillStyle = hub; ctx.beginPath(); ctx.arc(0, 0, hr, 0, TAU); ctx.fill();
+    ctx.save(); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.globalAlpha = 0.34 * k; ctx.fillStyle = P.bg; ctx.fillRect(0, 0, W, H); ctx.restore();
+    ctx.save(); if (theme === "dark") ctx.globalCompositeOperation = "lighter";
+    // a quiet light at the origin where it starts
+    const hr = 34 * px, hub = ctx.createRadialGradient(ox, oy, 0, ox, oy, hr); hub.addColorStop(0, c); hub.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.globalAlpha = k * 0.45; ctx.fillStyle = hub; ctx.beginPath(); ctx.arc(ox, oy, hr, 0, TAU); ctx.fill();
     if (f) {
-      const nodes = subtree(f).map((id) => g.byId.get(id)), arms = nodes.filter((n) => n.level < 4), leaves = nodes.filter((n) => n.level === 4 && (n.al ?? 1) > 0.5);
+      const nodes = subtree(f).map((id) => g.byId.get(id)), arms = nodes.filter((n) => (layoutMode === "radial" ? n.level < 4 : n.level > 1)), leaves = nodes.filter((n) => n.level === 4 && (n.al ?? 1) > 0.5);
       // the arms take the light through a feathered radial edge, so the front has no hard line
-      const fr = ctx.createRadialGradient(0, 0, Math.max(0, R - FE), 0, 0, R + 1); fr.addColorStop(0, c); fr.addColorStop(1, "rgba(0,0,0,0)");
+      const fr = ctx.createRadialGradient(ox, oy, Math.max(0, R - FE), ox, oy, R + 1); fr.addColorStop(0, c); fr.addColorStop(1, "rgba(0,0,0,0)");
       ctx.lineCap = "round"; ctx.strokeStyle = R > FE ? fr : c;
-      for (const [w, a] of [[4.5, 0.1], [1.5, 0.6]]) { // a faint bloom under a fine line
-        ctx.globalAlpha = a * k; ctx.lineWidth = w * px; ctx.beginPath();
+      const X = (n) => n.vx, Y = (n) => n.vy;
+      for (const [w, a] of [[4.5, 0.14], [1.6, 0.68]]) { // a faint bloom under a fine line
+        ctx.globalAlpha = a * k; ctx.lineWidth = w * px;
         for (const n of arms) {
-          const p = n.parent, x = n.vx, y = n.vy;
-          if (p.level === 0) { ctx.moveTo(0, 0); ctx.lineTo(x, y); continue; }
-          const rm = (Math.hypot(p.vx, p.vy) + Math.hypot(x, y)) / 2;
-          ctx.moveTo(p.vx, p.vy); ctx.bezierCurveTo(Math.cos(p.va) * rm, Math.sin(p.va) * rm, Math.cos(n.va) * rm, Math.sin(n.va) * rm, x, y);
+          const p = n.parent; if (!p) continue;
+          strokeEdge(p, n, X, Y);
         }
-        ctx.stroke();
       }
       // items ease in as the front passes them (four alpha steps keep it to a few batched paths)
       const steps = [[], [], [], []];
-      for (const n of leaves) { const d = (R - Math.hypot(n.vx, n.vy)) / FE; if (d > 0) steps[Math.min(3, Math.floor(sm(Math.min(1, d)) * 4))].push(n); }
+      for (const n of leaves) { const d = (R - Math.hypot(n.vx - ox, n.vy - oy)) / FE; if (d > 0) steps[Math.min(3, Math.floor(sm(Math.min(1, d)) * 4))].push(n); }
       ctx.fillStyle = c;
       steps.forEach((list, i) => {
         if (!list.length) return; const a = k * (i + 1) / 4;
-        ctx.globalAlpha = 0.12 * a; ctx.beginPath(); for (const n of list) { const r = DOT * 2 * n.vr; ctx.moveTo(n.vx + r, n.vy); ctx.arc(n.vx, n.vy, r, 0, TAU); } ctx.fill();
-        ctx.globalAlpha = 0.7 * a; ctx.beginPath(); for (const n of list) { const r = DOT * 1.05 * n.vr; ctx.moveTo(n.vx + r, n.vy); ctx.arc(n.vx, n.vy, r, 0, TAU); } ctx.fill();
+        if (layoutMode !== "radial" && list[0]?.cardW) {
+          ctx.strokeStyle = c; ctx.lineWidth = 2.4 * px; ctx.globalAlpha = 0.78 * a;
+          for (const n of list) { ctx.beginPath(); ctx.roundRect(n.vx - n.cardW / 2 - 2 * px, n.vy - n.cardH / 2 - 2 * px, n.cardW + 4 * px, n.cardH + 4 * px, 6 * px); ctx.stroke(); }
+        } else {
+          ctx.globalAlpha = 0.14 * a; ctx.beginPath(); for (const n of list) { const r = DOT * 2.2 * n.vr; ctx.moveTo(n.vx + r, n.vy); ctx.arc(n.vx, n.vy, r, 0, TAU); } ctx.fill();
+          ctx.globalAlpha = 0.74 * a; ctx.beginPath(); for (const n of list) { const r = DOT * 1.1 * n.vr; ctx.moveTo(n.vx + r, n.vy); ctx.arc(n.vx, n.vy, r, 0, TAU); } ctx.fill();
+        }
       });
     }
     ctx.restore();
@@ -873,29 +1123,58 @@ export function createAtlas({ canvas, region, onTap, onDown, onCamera, onHold, o
       ctx.fillStyle = ln.color; ctx.beginPath(); ctx.arc(lx - 3, ly, 3, 0, TAU); ctx.fill();
     });
   }
-  function text(str, x, y, ux, fill, halo, node) {
+  function text(str, x, y, ux, fill, halo, node, edge = false) {
     ctx.textAlign = Math.abs(ux) < 0.3 ? "center" : ux > 0 ? "left" : "right";
-    if (node) { const w = ctx.measureText(str).width, l = ctx.textAlign === "center" ? x - w / 2 : ctx.textAlign === "left" ? x : x - w; tags.push({ n: node, l: l - 8, r: l + w + 8, t: y - 16, b: y + 16 }); } // a group's name is a 32 px target
-    ctx.strokeStyle = halo; ctx.lineWidth = 6; ctx.lineJoin = "round"; ctx.strokeText(str, x, y); ctx.fillStyle = fill; ctx.fillText(str, x, y);
+    let s = String(str), tx = x;
+    const tm = guardLabels ? ctx.getTransform?.() : null;
+    const screenSpace = !tm || (Math.abs(tm.b) < 1e-4 && Math.abs(tm.c) < 1e-4);
+    if (guardLabels && screenSpace && W > 24) {
+      const PAD = 8, room = Math.max(24, W - PAD * 2);
+      let w = ctx.measureText(s).width;
+      if (w > room) {
+        const chars = [...s];
+        while (chars.length > 1 && ctx.measureText(chars.join("") + "…").width > room) chars.pop();
+        s = chars.join("").trimEnd() + "…";
+        w = ctx.measureText(s).width;
+        if (labelStats) labelStats.cut++;
+      }
+      const l = ctx.textAlign === "center" ? tx - w / 2 : ctx.textAlign === "right" ? tx - w : tx;
+      if (l < PAD) tx += PAD - l;
+      else if (l + w > W - PAD) tx -= l + w - (W - PAD);
+      if (labelStats) {
+        labelStats.drawn++;
+        if (tx !== x) labelStats.moved++;
+        const nl = ctx.textAlign === "center" ? tx - w / 2 : ctx.textAlign === "right" ? tx - w : tx;
+        if (nl < 0 || nl + w > W) labelStats.outside++;
+      }
+    }
+    if (node) { const w = ctx.measureText(s).width, l = ctx.textAlign === "center" ? tx - w / 2 : ctx.textAlign === "left" ? tx : tx - w; tags.push({ n: node, l: l - 8, r: l + w + 8, t: y - 16, b: y + 16, edge }); } // a group's name is a 32 px target
+    ctx.strokeStyle = halo; ctx.lineWidth = 6; ctx.lineJoin = "round"; ctx.strokeText(s, tx, y); ctx.fillStyle = fill; ctx.fillText(s, tx, y);
   }
 
   let hoverId = null;
-  canvas.addEventListener("pointermove", (e) => { if (e.pointerType !== "mouse" || pan) return; const p = local(e), h = hit(p.x, p.y); const id = h?.id ?? null; canvas.style.cursor = h ? "pointer" : "grab"; if (id !== hoverId) { hoverId = id; kick(); } });
+  canvas.addEventListener("pointermove", (e) => { if (e.pointerType !== "mouse" || pan) return; const p = local(e), h = hit(p.x, p.y); const id = h?.id ?? null; canvas.style.cursor = h ? "pointer" : "grab"; if (id !== hoverId) { hoverId = id; onHover?.(h ?? null); kick(); } }, sig);
+  canvas.addEventListener("pointerleave", () => { if (hoverId) { hoverId = null; onHover?.(null); kick(); } }, sig);
 
   resize();
   return {
     get graph() { return g; }, get cam() { return cam; },
+    get layoutMode() { return layoutMode; }, setLayoutMode,
+    get theme() { return theme; },
     setMotion(v) { motion = !!v; kick(); }, get motion() { return motion; }, get labels() { return lblK; }, get tags() { return tags.map((g) => ({ id: g.n.id, top: g.n.top, x: (g.l + g.r) / 2, y: (g.t + g.b) / 2 })); },
     setFormation, get formation() { return !!form?.on; },
-    setTracks, setGlow, get glow() { return glow && { gid: glow.gid, k: glow.k }; }, setLit, setFeatured, setPlaying, setTheme, setLens, setLinks, setLayers, zoomOn, focus, flyToIds, fitAll, kick, resize,
+    setTracks, setGlow, get glow() { return glow && { gid: glow.gid, k: glow.k }; }, setLit, setDissect, setCrossLinks, setFeatured, setPlaying, setTheme, setLens, setLinks, setLayers, zoomOn, focus, flyToIds, fitAll, kick, redraw, resize, destroy,
+    setKeepEdgeTag(fn) { edgeTagKeep = typeof fn === "function" ? fn : () => fn; kick(); },
+    toScreen(x, y) { const r = R(); return { x: r.x + r.w / 2 + (x - cam.x) * cam.s, y: r.y + r.h / 2 + (y - cam.y) * cam.s }; },
     setItems: setTracks, get org() { return org; },
     flyCam(c, ms) { flyTo({ ...c }, ms); }, get layerK() { return layerK(); },
     get region() { return R(); }, setBackdrop,
     get loupe() { return loupe && { ...loupeAt(), m: loupe.m, id: loupe.n?.id ?? null, cross: loupe.w }; },
     // Is this node's dot at least m px inside the free region, on screen right now?
     hitAt(sx, sy) { return hit(sx, sy); }, // what a tap at canvas point (sx, sy) would land on (tests aim with it)
-    screenOf(id) { const n = g.byId.get(id); if (!n) return null; const { cx, cy } = centre(); return { x: cx + (n.vx - cam.x) * cam.s, y: cy + (n.vy - cam.y) * cam.s }; },
+    screenOf(id) { const n = g.byId.get(id); if (!n) return null; const { cx, cy } = centre(); return { x: cx + ((n.vx ?? n.x) - cam.x) * cam.s, y: cy + ((n.vy ?? n.y) - cam.y) * cam.s }; },
     inView(id, m = 0) { const p = this.screenOf(id), r = R(); return !!p && p.x >= r.x + m && p.x <= r.x + r.w - m && p.y >= r.y + m && p.y <= r.y + r.h - m; },
     get focusId() { return focusId; }, set focusId(v) { focusId = v; kick(); },
+    get hoverId() { return hoverId; },
   };
 }
