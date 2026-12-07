@@ -12,7 +12,7 @@ import { encode as encodeHash, decode as decodeHash } from "../core/hash.js";
 import * as browse from "../core/browse.js";
 import { slugIndex, readPath } from "../core/links.js";
 import { grid, track as beatTrack } from "../core/beats.js";
-import { haptic, pressable, pressRing, HOLD, SLOP, FORCE } from "../ui/gestures.js";
+import { haptic, pressable, pressRing, setSoundFeel, getSoundFeel, setHapticAudioGuard, stickySnap, HOLD, SLOP, FORCE } from "../ui/gestures.js";
 import { configure, online } from "../ui/config.js";
 import * as social from "../ui/social.js";
 import * as cast from "../ui/cast.js";
@@ -45,6 +45,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   base ??= new URLSearchParams(location.search).get("data") ?? document.body.dataset.base ?? "./";
   const hayFn = AD.hay ?? ((x) => ({ title: x.name, author: x.sub, meta: x.path.map((p) => p[1]).join(" "), desc: x.text ?? "" }));
   const store = { get: (k, d) => { try { return JSON.parse(localStorage.getItem(`${NS}-${k}`)) ?? d; } catch { return d; } }, set: (k, v) => localStorage.setItem(`${NS}-${k}`, JSON.stringify(v)) };
+  setSoundFeel(!reduced && store.get("soundFeel", AD.soundFeel === true));
 
   // The active organisation decides an item's group (ring 1) and every colour on the page: the legend, the atlas
   // wedges, list headers, rows, card and player all read from these.
@@ -147,10 +148,14 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
       }
       const now = performance.now(), dy = e.clientY - d.y0; if (Math.abs(dy) > 4) d.moved = true;
       d.v = ((e.clientY - d.y) / Math.max(1, now - d.t)) * 1000; d.y = e.clientY; d.t = now;
-      const S = snaps(); let y = d.s0 + dy; if (y < S.full) y = S.full - (S.full - y) * 0.25; if (y > S.peek) y = S.peek + (y - S.peek) * 0.25; // rubber band
+      const S = snaps(); let y = d.s0 + dy, wall = 0;
+      if (y < S.full) { wall = -1; y = S.full - (S.full - y) * 0.25; }
+      else if (y > S.peek) { wall = 1; y = S.peek + (y - S.peek) * 0.25; }
+      if (wall !== 0 && wall !== d.wall) haptic("boundary", { velocity: Math.min(1, Math.abs(d.v) / 1400) });
+      d.wall = wall;
       sh.y = y; setSheetY(y);
       const near = y > (S.peek + S.half) / 2 ? "peek" : y > (S.half + S.full) / 2 ? "half" : "full", snap = snapFor(near);
-      if (DENSITY[sheet.dataset.snap] !== DENSITY[snap]) { setSnap(snap); haptic("touch"); }
+      if (DENSITY[sheet.dataset.snap] !== DENSITY[snap]) { setSnap(snap); haptic("detent", { velocity: Math.min(1, Math.abs(d.v) / 1200) }); }
     };
     const up = (e) => {
       const d = sh.drag; sh.drag = null; if (!d) return;
@@ -197,8 +202,8 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
       A.focus(n.id); showNode(n); renderMetro();
     },
     onDown: (n) => { if (n?.level === 4) { warm(n.t); AD.onContact?.(n.t); } },
-    onDetent: () => haptic("detent"),
-    onGroup: () => haptic("touch"),
+    onDetent: (d = 1) => haptic("detent", { pitch: 0.85 + d * 0.12 }),
+    onGroup: () => haptic("boundary"),
     onCamera: () => layerCam(),
     onLayer: (k) => { buzz(); toggleLane(k); },
     onTap: (n) => {
@@ -448,11 +453,18 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   // Hold a dot or a row and it plays from its body while you hold; slide across the map to preview whatever dot is
   // under you. Let go on an item to keep it; slide off into empty space to cancel and go back.
   const aud2 = new Audio(); aud2.preload = "auto";
+  setHapticAudioGuard(() => !audio.paused || !aud2.paused);
   let au = null, pendingSeek = null;
   function audition(t) {
     if (!t || au?.t === t) return;
+    const prevGrp = au?.t ? grpOf(au.t) : null;
+    const prevAt = au?.at ?? 0;
     if (!au) { au = { resume: !audio.paused, t: null, raf: 0, ph: 1 }; audio.pause(); }
-    au.t = t; au.at = performance.now(); au.failed = null; heldGesture = true; haptic("touch");
+    const dt = prevAt ? Math.max(16, performance.now() - prevAt) : 200;
+    const vel = Math.min(1, 90 / dt);
+    au.t = t; au.at = performance.now(); au.failed = null; heldGesture = true;
+    const nextGrp = grpOf(t);
+    haptic(prevGrp && nextGrp !== prevGrp ? "boundary" : "micro", { velocity: vel });
     if (t.media?.audio) {
       aud2.src = mediaUrl(t);
       aud2.addEventListener("loadedmetadata", () => { if (au?.t !== t) return; const d = aud2.duration || t.media.dur || 60; aud2.currentTime = Math.max(0, Math.min(d * 0.2, d - 10)); aud2.play().catch(() => {}); }, { once: true });
@@ -465,7 +477,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (aud2.paused || reduced) return;
     const b = beatAt(aud2.currentTime, au.t); if (!b) return;
     pressRing.pulse(Math.exp(-b.ph * 5) * b.acc * (b.e ?? 1));
-    if (b.ph < au.ph && b.acc >= 0.6 && performance.now() - au.at > 250) haptic("beat");
+    if (b.ph < au.ph && b.acc >= 0.6 && performance.now() - au.at > 250) haptic(b.acc >= 0.9 ? "bar" : "beat");
     au.ph = b.ph;
   }
   function endAudition(keepIt) {
@@ -562,8 +574,9 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
       const hasAny = state.picksOnly || state.pins.size || state.facet || state.project || state.layout !== DEF_LAYOUT || state.theme !== DEF_THEME || otherFilters() > 0;
       const bodyHtml = `<button role="menuitemcheckbox" aria-checked="${state.picksOnly}" class="sm-item${state.picksOnly ? " on" : ""}" data-cmd-picks="1"><b>${esc(PICKS.label)} only</b><small>${state.picks.size}</small></button>` +
         (AD.pins ?? []).map((P) => `<button role="menuitemcheckbox" aria-checked="${state.pins.has(P.id)}" class="sm-item${state.pins.has(P.id) ? " on" : ""}" data-cmd-pin="${esc(P.id)}"><b>${esc(P.label)}</b><small>${all.reduce((n, t) => n + (P.test(t) ? 1 : 0), 0)}</small></button>`).join("") +
-        `<div class="sm-grp">Canvas</div>` +
+        `<div class="sm-grp">Canvas & Feel</div>` +
         `<button role="menuitemcheckbox" aria-checked="${A.motion}" class="sm-item${A.motion ? " on" : ""}" data-cmd-motion="1"><b>Motion & live drift</b><small>${A.motion ? "On" : "Off"}</small></button>` +
+        `<button role="menuitemcheckbox" aria-checked="${getSoundFeel()}" class="sm-item${getSoundFeel() ? " on" : ""}" data-cmd-foley="1"><b>Acoustic micro-ticks</b><small>${getSoundFeel() ? "On" : "Off"}</small></button>` +
         (hasAny ? `<button role="menuitem" class="sm-item sm-reset" data-cmd-reset="1"><b>Reset all filters & view</b><small>default</small></button>` : "");
       return { title: ML.scope, clear: "", body: bodyHtml };
     }
@@ -711,18 +724,19 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   // Swipe right inside a sub-panel returns to root cleanly on touch screens.
   { let sx0 = null, sy0 = 0;
     sortMenu.addEventListener("touchstart", (e) => { if (sm.panel !== "root") { sx0 = e.touches[0].clientX; sy0 = e.touches[0].clientY; } else sx0 = null; }, { passive: true });
-    sortMenu.addEventListener("touchend", (e) => { if (sx0 === null) return; const dx = e.changedTouches[0].clientX - sx0, dy = e.changedTouches[0].clientY - sy0; sx0 = null; if (dx > 44 && dx > 1.5 * Math.abs(dy)) { buzz(); setMenuPanel("root"); } }, { passive: true }); }
+    sortMenu.addEventListener("touchend", (e) => { if (sx0 === null) return; const dx = e.changedTouches[0].clientX - sx0, dy = e.changedTouches[0].clientY - sy0; sx0 = null; if (dx > 44 && dx > 1.5 * Math.abs(dy)) { haptic("drillOut"); setMenuPanel("root"); } }, { passive: true }); }
   sortMenu.addEventListener("click", (e) => {
-    const drill = e.target.closest("[data-cmd-drill]"); if (drill) { buzz(); setMenuPanel(drill.dataset.cmdDrill); return; }
-    if (e.target.closest("[data-cmd-back]")) { buzz(); setMenuPanel("root"); return; }
-    const clr = e.target.closest("[data-cmd-clear]"); if (clr) { if (clr.dataset.cmdClear === "filter") setFacet(null); if (clr.dataset.cmdClear === "ship") setProject(null); return; }
+    const drill = e.target.closest("[data-cmd-drill]"); if (drill) { haptic("drillIn"); setMenuPanel(drill.dataset.cmdDrill); return; }
+    if (e.target.closest("[data-cmd-back]")) { haptic("drillOut"); setMenuPanel("root"); return; }
+    const clr = e.target.closest("[data-cmd-clear]"); if (clr) { haptic("release"); if (clr.dataset.cmdClear === "filter") setFacet(null); if (clr.dataset.cmdClear === "ship") setProject(null); return; }
     const lay = e.target.closest("[data-cmd-layout]"); if (lay) { setLayout(lay.dataset.cmdLayout); return; }
-    const thm = e.target.closest("[data-cmd-theme]"); if (thm) { buzz(); setTheme(thm.dataset.cmdTheme); return; }
-    const fc = e.target.closest("[data-cmd-facet]"); if (fc) { setFacet(fc.dataset.cmdFacet || null); closeSort(); return; }
-    const pr = e.target.closest("[data-cmd-project]"); if (pr) { setProject(pr.dataset.cmdProject || null); closeSort(); return; }
+    const thm = e.target.closest("[data-cmd-theme]"); if (thm) { haptic("detent"); setTheme(thm.dataset.cmdTheme); return; }
+    const fc = e.target.closest("[data-cmd-facet]"); if (fc) { haptic("keep"); setFacet(fc.dataset.cmdFacet || null); closeSort(); return; }
+    const pr = e.target.closest("[data-cmd-project]"); if (pr) { haptic("keep"); setProject(pr.dataset.cmdProject || null); closeSort(); return; }
     if (e.target.closest("[data-cmd-picks]")) { buzz(); state.picksOnly = !state.picksOnly; toList(); like = null; run({ fly: true }); renderCommandMenu(); return; }
     const pin = e.target.closest("[data-cmd-pin]"); if (pin) { buzz(); toggle(state.pins, pin.dataset.cmdPin); toList(); like = null; run({ fly: true }); renderCommandMenu(); return; }
     if (e.target.closest("[data-cmd-motion]")) { $("#motion")?.click(); renderCommandMenu(); return; }
+    if (e.target.closest("[data-cmd-foley]")) { const v = !getSoundFeel(); setSoundFeel(v); store.set("soundFeel", v); haptic(v ? "drillIn" : "drillOut"); renderCommandMenu(); toast(v ? "Acoustic micro-ticks on" : "Acoustic micro-ticks off"); return; }
     if (e.target.closest("[data-cmd-reset]")) {
       buzz(); state.facet = null; state.project = null; state.picksOnly = false; state.pins.clear();
       for (const [, v] of state.gs) v.clear();
@@ -805,7 +819,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   $("#pins").addEventListener("change", (e) => { const s = e.target.closest("[data-projpick]"); if (s) setProject(s.value || null); });
   // Hold (or press hard on) a filter chip: its items light up on the map, the light running out from the hub along
   // that group's arm. Letting go fades it; the hold never toggles the filter (pressable swallows the click).
-  pressable(chips, ".chip.feel", { color: (el) => el.style.getPropertyValue("--c"), onFire: (el) => A.setGlow(el.dataset.g), onEnd: () => A.setGlow(null) });
+  pressable(chips, ".chip.feel", { color: (el) => el.style.getPropertyValue("--c"), fireHaptic: "wave", onFire: (el) => A.setGlow(el.dataset.g), onEnd: () => A.setGlow(null) });
 
   // --- search -------------------------------------------------------------------------------------
   const expand = expander(AD.expansions ?? []);
@@ -1287,8 +1301,25 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   });
   body.addEventListener("input", (e) => {
     const inp = e.target.closest("input.tune"), t = state.sel && byId.get(state.sel); if (!inp || !t?.p) return;
-    if (!tune) tune = { seed: t.id, p: Object.fromEntries(Object.entries(t.p).filter(([k, v]) => v != null && words[k])), rows: null };
-    const k = inp.dataset.k, v = inp.value / 100; tune.p[k] = v;
+    if (!tune) tune = { seed: t.id, p: Object.fromEntries(Object.entries(t.p).filter(([k, v]) => v != null && words[k])), rows: null, notch: {}, step: {} };
+    const k = inp.dataset.k, raw = +inp.value;
+    // Magnetic sticky notches apply during pointer drag only so keyboard ArrowLeft/ArrowRight can reach every 1% value.
+    const snap = tuning ? stickySnap(raw, [0, 25, 50, 75, 100], 2.5) : { value: raw, snapped: false, notch: null };
+    if (snap.snapped) {
+      inp.value = String(snap.value);
+      if (tune.notch?.[k] !== snap.notch) {
+        if (tune.notch) tune.notch[k] = snap.notch;
+        haptic("detent", { pitch: 0.8 + (snap.value / 100) * 0.45 });
+      }
+    } else {
+      if (tune.notch) tune.notch[k] = null;
+      const bucket = Math.round(raw / 5);
+      if (tune.step?.[k] !== bucket) {
+        if (tune.step) tune.step[k] = bucket;
+        haptic("micro", { pitch: 0.78 + (raw / 100) * 0.48 });
+      }
+    }
+    const v = +inp.value / 100; tune.p[k] = v;
     const mb = inp.parentElement; let g = mb.querySelector(".tg"); if (!g) { g = document.createElement("i"); g.className = "tg"; mb.prepend(g); }
     g.style.left = `${v * 100}%`;
     const M = meters.find((x) => x.key === k); if (M?.stops) mb.parentElement.style.setProperty("--k", rampOf(M.stops, v));
@@ -1363,8 +1394,8 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (act === "similar") { if (scorers.length) return setView("similar"); like = t; q.value = ""; state.view = "library"; run({ fly: true }); }
   });
   function pick(id) {
-    buzz();
     const on = !state.picks.has(id);
+    haptic(on ? "keep" : "release");
     on ? state.picks.add(id) : state.picks.delete(id);
     store.set("picks", [...state.picks]);
     social.like(id, on);
@@ -1546,13 +1577,25 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     const name = $("#pubname").value.trim(); if (!name || !state.picks.size) return toast("Name it first");
     try { const id = await social.publish(name, [...state.picks]); buzz(); toast(`Published “${name}”`); state.plist = null; renderBody(false); history.replaceState(null, "", location.pathname + location.search + "#pl=" + id); } catch (err) { toast(err.message === "limit" ? "20 lists per person" : "Couldn't publish right now"); }
   });
-  { // scrub: the thumb items the finger every move; the media seeks once, on release
-    const sc = $(".scrub") ?? document.createElement("div"); let on = false;
+  { // scrub: the thumb items the finger every move with beat/bar/notch detents; the media seeks once, on release
+    const sc = $(".scrub") ?? document.createElement("div"); let on = false, lastBucket = -1, lastX = 0, lastAt = 0;
     if (!sc.isConnected) sc.innerHTML = `<div class="track"></div>`;
-    const tr = sc.querySelector(".track"), at = (e) => { const r = tr.getBoundingClientRect(); scrubK = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)); tick(); };
-    sc.addEventListener("pointerdown", (e) => { e.stopPropagation(); on = true; sc.setPointerCapture(e.pointerId); sc.classList.add("on"); at(e); });
+    const tr = sc.querySelector(".track"), at = (e) => {
+      const r = tr.getBoundingClientRect();
+      const k = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+      scrubK = k;
+      const now = performance.now(), vel = lastAt ? Math.min(1, Math.abs(e.clientX - lastX) / Math.max(16, now - lastAt) / 1.4) : 0;
+      lastX = e.clientX; lastAt = now;
+      const bucket = Math.round(k * 20);
+      if (bucket !== lastBucket) {
+        lastBucket = bucket;
+        haptic(bucket % 5 === 0 ? "detent" : "micro", { velocity: vel, pitch: 0.8 + k * 0.45 });
+      }
+      tick();
+    };
+    sc.addEventListener("pointerdown", (e) => { e.stopPropagation(); on = true; lastBucket = -1; lastX = e.clientX; lastAt = performance.now(); try { sc.setPointerCapture(e.pointerId); } catch {} sc.classList.add("on"); haptic("touch"); at(e); });
     sc.addEventListener("pointermove", (e) => on && at(e));
-    const off = (e) => { if (on && e.type === "pointerup" && audio.duration) audio.currentTime = scrubK * audio.duration; on = false; scrubK = null; sc.classList.remove("on"); tick(); };
+    const off = (e) => { if (on && e.type === "pointerup" && audio.duration) { audio.currentTime = scrubK * audio.duration; haptic("land"); } on = false; scrubK = null; lastBucket = -1; sc.classList.remove("on"); tick(); };
     sc.addEventListener("pointerup", off); sc.addEventListener("pointercancel", off);
   }
   addEventListener("keydown", (e) => {
