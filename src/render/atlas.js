@@ -107,10 +107,15 @@ void main() {
 
 export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, onDown, onCamera, onHold, onDetent, onGroup, onLayer, lite = false, leafOrder, title = "Atlas", caps = true, levels = null,
   pose = basePose, tuftOf = baseTuftOf, decay = () => 5, ringed = () => false, big = () => false, activity = null, layoutOpts = {}, layoutMode: initMode = "radial",
-  leafImage = null, leafCard = null, drawIcon = null, animatedItem = null }) {
+  leafImage = null, leafCard = null, drawIcon = null, animatedItem = null, guardLabels = false, keepEdgeTag = null }) {
   const cap = (s) => (caps ? String(s).toUpperCase() : String(s));
   const LV = levels ?? ["Group", "Sub-group", "Technique", "Item"];
   const CARD_CFG = { radialW: 13.5, radialH: 17, ...(leafCard ?? {}) };
+  const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const sig = ac ? { signal: ac.signal } : undefined;
+  let destroyed = false;
+  let edgeTagKeep = typeof keepEdgeTag === "function" ? keepEdgeTag : () => keepEdgeTag;
+  const labelStats = guardLabels ? (canvas.__labels = { drawn: 0, moved: 0, cut: 0, dropped: 0, outside: 0 }) : null;
   // Two layers: `layer` caches the static atlas (bands, edges, dots, nodes, labels) and is only
   // redrawn when the camera, data or an animation changes it; playback then costs one blit plus
   // the beat ring and pills per frame.
@@ -153,14 +158,17 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
   const col = (top) => { const F = top && g.colors?.[top]; return F ? (theme === "dark" ? F.night : F.color) : pal().mute; };
 
   function resize() {
+    if (destroyed) return;
     const r = canvas.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return;
     dpr = Math.min(devicePixelRatio || 1, 3); W = r.width; H = r.height;
     canvas.width = layer.width = Math.round(W * dpr); canvas.height = layer.height = Math.round(H * dpr);
     if (fly) { fly.width = canvas.width; fly.height = canvas.height; flyOn = false; layerKey = ""; }
     if (gp) { glc.width = canvas.width; glc.height = canvas.height; }
     gen++; kick();
   }
-  new ResizeObserver(resize).observe(canvas);
+  const ro = new ResizeObserver(resize);
+  ro.observe(canvas);
 
   // --- data ---------------------------------------------------------------------------------
   let org = null;
@@ -176,6 +184,7 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
       n.dx = from.dx ?? from.x ?? 0; n.dy = from.dy ?? from.y ?? 0; n.al = o ? o.al : 0;
     }
     if (form && !assignForm()) form = null;
+    if (glow) glow.f = g.byId.get("f:" + glow.gid) ?? null;
     gen++; applyLit(); kick();
   }
   function setLayoutMode(mode, refit = true) {
@@ -389,12 +398,13 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
   const toWorld = (sx, sy) => { const { cx, cy } = centre(); return { x: (sx - cx) / cam.s + cam.x, y: (sy - cy) / cam.s + cam.y }; };
   const local = (e) => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
   canvas.addEventListener("pointerdown", (e) => {
-    canvas.setPointerCapture(e.pointerId); pts.set(e.pointerId, local(e)); tween = null; vel = null;
+    try { canvas.setPointerCapture(e.pointerId); } catch {}
+    pts.set(e.pointerId, local(e)); tween = null; vel = null;
     if (pts.size === 1) { const p = local(e); pan = { p, cam: { ...cam } }; moved = false; samples = [{ t: performance.now(), ...p }];
       if (onDown && pts.size === 1) onDown(hit(p.x, p.y)); // contact: the app can start fetching what's under the finger
       if (onHold) { hold = { lx: p.x, ly: p.y, cx: e.clientX, cy: e.clientY, p0: e.pressure, on: false, armed: false }; hold.a = setTimeout(() => { if (hold && !hold.on) { hold.armed = true; onHold("arm", hit(hold.lx, hold.ly), hold.cx, hold.cy); } }, 110); hold.t = setTimeout(fireHold, HOLD_MS); } }
     if (pts.size === 2) { dropHold(); det = DET.filter((x) => cam.s >= x).length; const [a, b] = [...pts.values()]; const m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), s: cam.s, w: toWorld(m.x, m.y) }; pan = null; moved = true; }
-  });
+  }, sig);
   canvas.addEventListener("pointermove", (e) => {
     if (!pts.has(e.pointerId)) return;
     pts.set(e.pointerId, local(e));
@@ -416,7 +426,7 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
       samples.push({ t: performance.now(), ...p }); if (samples.length > 6) samples.shift();
       kick(); onCamera?.();
     }
-  });
+  }, sig);
   const end = (e) => {
     if (!pts.has(e.pointerId)) return;
     const p = local(e); pts.delete(e.pointerId);
@@ -437,17 +447,17 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
     }
     pan = null;
   };
-  canvas.addEventListener("pointerup", end); canvas.addEventListener("pointercancel", end);
+  canvas.addEventListener("pointerup", end, sig); canvas.addEventListener("pointercancel", end, sig);
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault(); tween = null; vel = null;
     const p = local(e), w = toWorld(p.x, p.y), { cx, cy } = centre();
     cam.s = clamp(cam.s * Math.exp(-e.deltaY * 0.0016), 0.05, 12);
     cam.x = w.x - (p.x - cx) / cam.s; cam.y = w.y - (p.y - cy) / cam.s; detent(); kick(); onCamera?.();
-  }, { passive: false });
-  canvas.addEventListener("contextmenu", (e) => e.preventDefault()); // a long press is ours, not the browser's
+  }, { passive: false, ...(sig ?? {}) });
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault(), sig); // a long press is ours, not the browser's
 
   function hit(sx, sy) {
-    for (const g of tags) if (sx >= g.l && sx <= g.r && sy >= g.t && sy <= g.b) return g.n; // names first: they are what you aim at
+    for (const g of tags) if (!g.edge && sx >= g.l && sx <= g.r && sy >= g.t && sy <= g.b) return g.n; // on-screen group names first
     const w = toWorld(sx, sy); let best = null, bd = Infinity;
     for (const n of g.byId.values()) {
       if (n.level === 0 || (n.al ?? 1) < 0.2) continue;
@@ -459,16 +469,30 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
         }
         continue;
       }
-      const rad = n.level === 4 ? Math.max((leafImage ? CARD_CFG.radialW * 0.65 : DOT) + 4, 14 / cam.s) : (n.level === 1 ? 34 : n.level === 2 ? 22 : 16) / Math.min(cam.s, 1.4);
+      const rad = n.level === 4 ? Math.max((leafImage ? CARD_CFG.radialW * 0.65 : DOT) + 4, 14 / cam.s) : (leafImage ? (n.level === 1 ? 34 : n.level === 2 ? 22 : 16) : (n.level === 1 ? 30 : n.level === 2 ? 18 : 14)) / Math.min(cam.s, 1.4);
       const d = Math.hypot(n.x - w.x, n.y - w.y);
       if (d < rad && d / rad < bd) { bd = d / rad; best = n; }
     }
-    return best;
+    if (best) return best;
+    for (const g of tags) if (g.edge && sx >= g.l && sx <= g.r && sy >= g.t && sy <= g.b) return g.n; // off-screen compass tags never steal taps from visible dots
+    return null;
   }
 
   // --- render -------------------------------------------------------------------------------
   let lastFit = 0; const tags = [];
-  function kick() { if (!raf) raf = requestAnimationFrame(frame); }
+  function kick() { if (!destroyed && !raf) raf = requestAnimationFrame(frame); }
+  function redraw() { if (destroyed) return; gen++; kick(); }
+  function destroy() {
+    if (destroyed) return;
+    destroyed = true;
+    dropHold();
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    ro.disconnect();
+    ac?.abort();
+    pts.clear();
+    glow = null; lit = null; tween = null; vel = null; motion = false;
+    fly?.remove(); glc?.remove();
+  }
   function frame(now) {
     raf = 0;
     const dt = clamp(now - last, 0, 64); last = now; // rAF timestamps can predate performance.now() at kick time
@@ -914,8 +938,10 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
         const qx = sx(n.b.L), qy = sy(n.b.L); if (qx > r.x && qx < r.x + r.w && qy > r.y && qy < r.y + r.h) continue; // it is on screen already
         const dx = qx - mx, dy = qy - my, k = Math.min((r.w / 2 - 44) / Math.abs(dx || 1e-6), (r.h / 2 - 14) / Math.abs(dy || 1e-6));
         const px = mx + dx * k, py = my + dy * k, lab = (dx < 0 ? "‹ " : "") + cap(n.n.name) + (dx >= 0 ? " ›" : ""), w2 = ctx.measureText(lab).width / 2 + 6;
+        const keep = edgeTagKeep?.();
+        if (keep != null && cap(n.n.name) !== cap(keep)) { if (labelStats) labelStats.dropped++; continue; }
         if (put.some((o) => Math.abs(o.x - px) < o.w + w2 && Math.abs(o.y - py) < 18)) continue;
-        put.push({ x: px, y: py, w: w2 }); ctx.globalAlpha = 0.8; text(lab, px, py, 0, col(n.n.top), P.bg, n.n);
+        put.push({ x: px, y: py, w: w2 }); ctx.globalAlpha = 0.8; text(lab, px, py, 0, col(n.n.top), P.bg, n.n, true);
       }
     }
     }
@@ -932,7 +958,7 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
     kick();
   }
   function drawGlow(P) {
-    const now = performance.now(), G = glow, f = G.f, sm = (x) => x * x * (3 - 2 * x);
+    const now = performance.now(), G = glow, f = g.byId.get("f:" + G.gid) ?? G.f, sm = (x) => x * x * (3 - 2 * x);
     G.k = G.out ? Math.max(0, G.k0 * (1 - (now - G.out) / 480)) : Math.min(1, (now - G.t0) / 320);
     if (G.out && G.k <= 0) { glow = null; return; }
     if (!G.out) G.k0 = G.k;
@@ -1097,15 +1123,38 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
       ctx.fillStyle = ln.color; ctx.beginPath(); ctx.arc(lx - 3, ly, 3, 0, TAU); ctx.fill();
     });
   }
-  function text(str, x, y, ux, fill, halo, node) {
+  function text(str, x, y, ux, fill, halo, node, edge = false) {
     ctx.textAlign = Math.abs(ux) < 0.3 ? "center" : ux > 0 ? "left" : "right";
-    if (node) { const w = ctx.measureText(str).width, l = ctx.textAlign === "center" ? x - w / 2 : ctx.textAlign === "left" ? x : x - w; tags.push({ n: node, l: l - 8, r: l + w + 8, t: y - 16, b: y + 16 }); } // a group's name is a 32 px target
-    ctx.strokeStyle = halo; ctx.lineWidth = 6; ctx.lineJoin = "round"; ctx.strokeText(str, x, y); ctx.fillStyle = fill; ctx.fillText(str, x, y);
+    let s = String(str), tx = x;
+    const tm = guardLabels ? ctx.getTransform?.() : null;
+    const screenSpace = !tm || (Math.abs(tm.b) < 1e-4 && Math.abs(tm.c) < 1e-4);
+    if (guardLabels && screenSpace && W > 24) {
+      const PAD = 8, room = Math.max(24, W - PAD * 2);
+      let w = ctx.measureText(s).width;
+      if (w > room) {
+        const chars = [...s];
+        while (chars.length > 1 && ctx.measureText(chars.join("") + "…").width > room) chars.pop();
+        s = chars.join("").trimEnd() + "…";
+        w = ctx.measureText(s).width;
+        if (labelStats) labelStats.cut++;
+      }
+      const l = ctx.textAlign === "center" ? tx - w / 2 : ctx.textAlign === "right" ? tx - w : tx;
+      if (l < PAD) tx += PAD - l;
+      else if (l + w > W - PAD) tx -= l + w - (W - PAD);
+      if (labelStats) {
+        labelStats.drawn++;
+        if (tx !== x) labelStats.moved++;
+        const nl = ctx.textAlign === "center" ? tx - w / 2 : ctx.textAlign === "right" ? tx - w : tx;
+        if (nl < 0 || nl + w > W) labelStats.outside++;
+      }
+    }
+    if (node) { const w = ctx.measureText(s).width, l = ctx.textAlign === "center" ? tx - w / 2 : ctx.textAlign === "left" ? tx : tx - w; tags.push({ n: node, l: l - 8, r: l + w + 8, t: y - 16, b: y + 16, edge }); } // a group's name is a 32 px target
+    ctx.strokeStyle = halo; ctx.lineWidth = 6; ctx.lineJoin = "round"; ctx.strokeText(s, tx, y); ctx.fillStyle = fill; ctx.fillText(s, tx, y);
   }
 
   let hoverId = null;
-  canvas.addEventListener("pointermove", (e) => { if (e.pointerType !== "mouse" || pan) return; const p = local(e), h = hit(p.x, p.y); const id = h?.id ?? null; canvas.style.cursor = h ? "pointer" : "grab"; if (id !== hoverId) { hoverId = id; onHover?.(h ?? null); kick(); } });
-  canvas.addEventListener("pointerleave", () => { if (hoverId) { hoverId = null; onHover?.(null); kick(); } });
+  canvas.addEventListener("pointermove", (e) => { if (e.pointerType !== "mouse" || pan) return; const p = local(e), h = hit(p.x, p.y); const id = h?.id ?? null; canvas.style.cursor = h ? "pointer" : "grab"; if (id !== hoverId) { hoverId = id; onHover?.(h ?? null); kick(); } }, sig);
+  canvas.addEventListener("pointerleave", () => { if (hoverId) { hoverId = null; onHover?.(null); kick(); } }, sig);
 
   resize();
   return {
@@ -1114,7 +1163,8 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
     get theme() { return theme; },
     setMotion(v) { motion = !!v; kick(); }, get motion() { return motion; }, get labels() { return lblK; }, get tags() { return tags.map((g) => ({ id: g.n.id, top: g.n.top, x: (g.l + g.r) / 2, y: (g.t + g.b) / 2 })); },
     setFormation, get formation() { return !!form?.on; },
-    setTracks, setGlow, get glow() { return glow && { gid: glow.gid, k: glow.k }; }, setLit, setDissect, setCrossLinks, setFeatured, setPlaying, setTheme, setLens, setLinks, setLayers, zoomOn, focus, flyToIds, fitAll, kick, resize,
+    setTracks, setGlow, get glow() { return glow && { gid: glow.gid, k: glow.k }; }, setLit, setDissect, setCrossLinks, setFeatured, setPlaying, setTheme, setLens, setLinks, setLayers, zoomOn, focus, flyToIds, fitAll, kick, redraw, resize, destroy,
+    setKeepEdgeTag(fn) { edgeTagKeep = typeof fn === "function" ? fn : () => fn; kick(); },
     toScreen(x, y) { const r = R(); return { x: r.x + r.w / 2 + (x - cam.x) * cam.s, y: r.y + r.h / 2 + (y - cam.y) * cam.s }; },
     setItems: setTracks, get org() { return org; },
     flyCam(c, ms) { flyTo({ ...c }, ms); }, get layerK() { return layerK(); },
@@ -1122,7 +1172,7 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
     get loupe() { return loupe && { ...loupeAt(), m: loupe.m, id: loupe.n?.id ?? null, cross: loupe.w }; },
     // Is this node's dot at least m px inside the free region, on screen right now?
     hitAt(sx, sy) { return hit(sx, sy); }, // what a tap at canvas point (sx, sy) would land on (tests aim with it)
-    screenOf(id) { const n = g.byId.get(id); if (!n) return null; const { cx, cy } = centre(); return { x: cx + (n.vx - cam.x) * cam.s, y: cy + (n.vy - cam.y) * cam.s }; },
+    screenOf(id) { const n = g.byId.get(id); if (!n) return null; const { cx, cy } = centre(); return { x: cx + ((n.vx ?? n.x) - cam.x) * cam.s, y: cy + ((n.vy ?? n.y) - cam.y) * cam.s }; },
     inView(id, m = 0) { const p = this.screenOf(id), r = R(); return !!p && p.x >= r.x + m && p.x <= r.x + r.w - m && p.y >= r.y + m && p.y <= r.y + r.h - m; },
     get focusId() { return focusId; }, set focusId(v) { focusId = v; kick(); },
     get hoverId() { return hoverId; },

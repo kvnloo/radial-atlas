@@ -13,6 +13,7 @@
     "./render/*": "./src/render/*.js",
     "./ui/*": "./src/ui/*.js",
     "./app/*": "./src/app/*.js",
+    "./native/*": "./native/*",
     "./tools/*": "./tools/*"
   },
   "scripts": {
@@ -25,6 +26,7 @@
   },
   "bin": {
     "atlas-bundle": "tools/bundle.mjs",
-    "atlas-serve": "tools/serve.mjs"
+    "atlas-serve": "tools/serve.mjs",
+    "atlas-census": "tools/ecosystem-census.mjs"
   }
 }

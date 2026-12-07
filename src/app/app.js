@@ -8,6 +8,7 @@ import { shade } from "../core/color.js";
 import { search, prepHay, expander, DIM, attachVectors } from "../core/search.js";
 import { neighbours as nearest, tuneMatch } from "../core/similar.js";
 import { organise, lensStops, measure, leafOrder, validateAdapter, validateItems } from "../core/adapter.js";
+import { validateSurface } from "../core/surface.js";
 import { encode as encodeHash, decode as decodeHash } from "../core/hash.js";
 import * as browse from "../core/browse.js";
 import { slugIndex, readPath } from "../core/links.js";
@@ -28,6 +29,9 @@ import { snapOnSelect, inAppSlug } from "../core/sheet.js";
 
 export async function createAtlasApp({ root = document.body, adapter: AD, base = null } = {}) {
   const bad = validateAdapter(AD); if (bad.length) throw new Error("adapter: " + bad.join("; "));
+  const surf = validateSurface(AD); if (surf.unknown.length) console.warn("[atlas-engine] unknown adapter keys:", surf.unknown);
+  const appAC = new AbortController(), appSig = { signal: appAC.signal }, appROs = [];
+  const observeRO = (cb, ...els) => { const ro = new ResizeObserver(cb); for (const el of els) if (el) ro.observe(el); appROs.push(ro); return ro; };
   if (!root.querySelector("#atlas")) root.insertAdjacentHTML("afterbegin", shellHTML(AD));
   if (AD.caps === false) document.documentElement.style.setProperty("--caps", "none");
   // adapter.media === false: a data set with nothing to play. No transport (play/pause, prev/next, scrub, radio,
@@ -180,6 +184,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   const A = createAtlas({
     canvas, lite: cast.isTV, leafOrder: leafOrder(AD), title: AD.title, caps: AD.caps !== false, levels: AD.levels, layoutOpts: AD.layout ?? {}, layoutMode: state.layout,
     leafImage: AD.leafImage ?? null, leafCard: AD.leafCard ?? null, drawIcon: AD.drawIcon ?? null, animatedItem: AD.animatedItem ?? null,
+    guardLabels: AD.guardLabels ?? false, keepEdgeTag: AD.keepEdgeTag ?? null,
     pose: AD.motion?.pose, tuftOf: AD.motion?.tuftOf, decay: AD.motion?.decay ?? (() => 5),
     ringed: (t) => t.src === "mine", big: (t) => state.picks.has(t.id), activity: AD.activity ?? null,
     region: () => {
@@ -279,7 +284,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   }
   $("#facetbtn")?.addEventListener("click", (e) => { e.stopPropagation(); buzz(); fmOpen ? closeFacet() : openFacet(); });
   $("#facetmenu")?.addEventListener("click", (e) => { const b = e.target.closest("[data-facet]"); if (b) setFacet(b.dataset.facet || null); });
-  document.addEventListener("pointerdown", (e) => { if (fmOpen && !e.target.closest("#facetmenu, #facetbtn")) closeFacet(); }, true);
+  document.addEventListener("pointerdown", (e) => { if (fmOpen && !e.target.closest("#facetmenu, #facetbtn")) closeFacet(); }, { capture: true, signal: appAC.signal });
 
   let projects = [];
   function projectList() { return typeof AD.projects === "function" ? AD.projects(all) : (AD.projects ?? projects); }
@@ -427,7 +432,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
       if (e.key === "Escape") { e.stopImmediatePropagation(); closeLightbox(); }
       else if (e.key === "ArrowRight" || e.key === " ") { e.preventDefault(); e.stopImmediatePropagation(); stepLightbox(1); }
       else if (e.key === "ArrowLeft") { e.preventDefault(); e.stopImmediatePropagation(); stepLightbox(-1); }
-    }, true);
+    }, { capture: true, signal: appAC.signal });
   }
 
   // --- layers: an item's lanes as rings around its dot at full zoom, with show / hide in its card ----------------
@@ -748,7 +753,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (b !== sm.hot) lightRow(b);
     pickLens(b, () => { if (b.dataset.lens !== state.lens) { haptic("keep"); setLens(b.dataset.lens); } });
   });
-  document.addEventListener("pointerdown", (e) => { if (sm.open && !e.target.closest("#sortmenu, #sortbtn")) closeSort(); }, true);
+  document.addEventListener("pointerdown", (e) => { if (sm.open && !e.target.closest("#sortmenu, #sortbtn")) closeSort(); }, { capture: true, signal: appAC.signal });
 
   function renderChips() {
     restPulse();
@@ -1037,7 +1042,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     el.innerHTML = `<i></i><b>${R.here}</b><span>here</span><span class="sep"></span><b>${social.compact(R.views)}</b><span>visits</span>`;
     el.classList.remove("tight"); const row = el.parentElement; if (row.scrollWidth > row.clientWidth + 1) el.classList.add("tight");
   }
-  addEventListener("resize", () => renderLive());
+  addEventListener("resize", () => renderLive(), appSig);
   let roomT = 0;
   social.onRoom(() => { renderLive(); renderPlayer(); clearTimeout(roomT); roomT = setTimeout(() => { if (tuning) return; if (state.view === "community" || state.view === "track") { const st = body.scrollTop; renderBody(false); body.scrollTop = st; } }, 120); });
   function startRadio(kind) {
@@ -1298,7 +1303,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (!tuning) return; tuning = false; buzz();
     clearTimeout(tuneT); if (tune) retune();
     if (tunePaint) { tunePaint = false; const st = body.scrollTop; renderBody(false); body.scrollTop = st; }
-  });
+  }, appSig);
   body.addEventListener("input", (e) => {
     const inp = e.target.closest("input.tune"), t = state.sel && byId.get(state.sel); if (!inp || !t?.p) return;
     if (!tune) tune = { seed: t.id, p: Object.fromEntries(Object.entries(t.p).filter(([k, v]) => v != null && words[k])), rows: null, notch: {}, step: {} };
@@ -1425,8 +1430,8 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     fi.onchange = async () => { const f = fi.files[0]; if (f) ta.value = await f.text(); };
     m.querySelector("[data-go-imp]").onclick = () => { const v = ta.value.trim(); if (!v) return; m.close(); buzz(); try { addMine(IMP.parse(v, all)); } catch (e) { toast(e.message); } };
   }
-  addEventListener("dragover", (e) => { if (IMP && [...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) e.preventDefault(); });
-  addEventListener("drop", async (e) => { const f = IMP && [...(e.dataTransfer?.files ?? [])].find((x) => /\.(csv|txt)$/i.test(x.name) || x.type.startsWith("text/")); if (f) { e.preventDefault(); try { addMine(IMP.parse(await f.text(), all)); } catch (err) { toast(err.message); } } });
+  addEventListener("dragover", (e) => { if (IMP && [...(e.dataTransfer?.items ?? [])].some((i) => i.kind === "file")) e.preventDefault(); }, appSig);
+  addEventListener("drop", async (e) => { const f = IMP && [...(e.dataTransfer?.files ?? [])].find((x) => /\.(csv|txt)$/i.test(x.name) || x.type.startsWith("text/")); if (f) { e.preventDefault(); try { addMine(IMP.parse(await f.text(), all)); } catch (err) { toast(err.message); } } }, appSig);
   function forgetMine() { all = all.filter((t) => t.src !== "mine"); byId = new Map(all.map((t) => [t.id, t])); mine.ids = []; store.set("mine", null); for (const k in orgs) delete orgs[k]; org = orgFor(state.lens); atlasIds = ""; toast("Your list is gone from this device"); run({ fly: true }); }
   const mineHTML = () => {
     if (!IMP || cast.isTV) return "";
@@ -1628,7 +1633,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (e.key === "ArrowRight" && audio.duration) audio.currentTime = Math.min(audio.duration, audio.currentTime + 5);
     if (e.key === "ArrowLeft") audio.currentTime = Math.max(0, audio.currentTime - 5);
     if (e.key === "Escape") { A.fitAll(650); showNode(null); renderMetro(A.graph.root); }
-  });
+  }, appSig);
 
   // --- url state, pretty links & sharing ---------------------------------------------------------------
   const pretty = !!document.querySelector("base[href='/']") && !!AD.pretty; // served at a root that rewrites /<noun>/<slug>
@@ -1671,7 +1676,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   }
   let pendingPlist = null, pendingRoom = null;
   // A followed in-app link (#t=<id>, e.g. a briefing's link(id)) opens that item; replaceState never fires this.
-  addEventListener("hashchange", () => { const id = decodeHash(location.hash, hashSpec()).sel; if (id && id !== state.sel && byId.has(id)) select(id, { fly: true, view: "track", deep: true }); });
+  addEventListener("hashchange", () => { const id = decodeHash(location.hash, hashSpec()).sel; if (id && id !== state.sel && byId.has(id)) select(id, { fly: true, view: "track", deep: true }); }, appSig);
   const qr = (text) => renderSVG(text, { border: 2, pixelSize: 8, whiteColor: "#ece8df", blackColor: "#0d1112" });
   const bare = (u) => u.replace(/^https?:\/\//, "");
   function shareLink() {
@@ -1745,10 +1750,10 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   if (cast.isTV) document.documentElement.classList.add("tv", "tv-" + cast.tvKind);
 
   // --- boot ---------------------------------------------------------------------------------------
-  { const ro = new ResizeObserver(() => { measureGeo(); if (!wide() && !sh.drag) sheetTo(sh.target); atlasRefit(); }); ro.observe($(".top")); ro.observe($(".dock")); ro.observe(rail); }
-  new ResizeObserver(() => fitSubs()).observe(body);
-  new ResizeObserver(() => { measureGeo(); if (!wide() && !sh.drag && !sh.raf) sh.raf = requestAnimationFrame(sheetStep); }).observe($("#player"));
-  addEventListener("resize", () => { measureGeo(); if (!wide()) { sh.y = snaps()[sh.target]; setSheetY(sh.y); } else { sheet.style.transform = rail.style.transform = ""; } atlasRefit(); });
+  observeRO(() => { measureGeo(); if (!wide() && !sh.drag) sheetTo(sh.target); atlasRefit(); }, $(".top"), $(".dock"), rail);
+  observeRO(() => fitSubs(), body);
+  observeRO(() => { measureGeo(); if (!wide() && !sh.drag && !sh.raf) sh.raf = requestAnimationFrame(sheetStep); }, $("#player"));
+  addEventListener("resize", () => { measureGeo(); if (!wide()) { sh.y = snaps()[sh.target]; setSheetY(sh.y); } else { sheet.style.transform = rail.style.transform = ""; } atlasRefit(); }, appSig);
   if (!cast.isTV && matchMedia("(pointer: coarse)").matches && !matchMedia("(display-mode: fullscreen), (display-mode: standalone)").matches && document.documentElement.requestFullscreen && AD.fullscreenHint !== false) {
     const off = () => store.get("fs", "") === "no", FSH_MS = 3500;
     const fsHint = (delay, armNow) => {
@@ -1807,7 +1812,18 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (!cast.isTV && pendingRoom && /^[a-z0-9]{6}$/i.test(pendingRoom)) joinPrompt(pendingRoom.toLowerCase());
     social.join(() => ({ track: state.sel, playing: !audio.paused })).then(async () => { const back = await social.syncLikes(new Set(store.get("picks", []))); if (back.length) { back.forEach((id) => state.picks.add(id)); store.set("picks", [...state.picks]); renderChips(); } renderBody(false); });
   }
-  const api = { A, state, adapter: AD, get all() { return all; }, get result() { return result; }, audio, select, run, setView, setLens, setLayout, setTheme, setFacet, setProject, toggleDissect, clearDissect, openLightbox, setLibMode, openSort, closeSort, setMenuPanel, sheetTo, modelReady, addMine, startRadio, toggleLane };
+  function destroy() {
+    appAC.abort();
+    for (const ro of appROs) ro.disconnect();
+    appROs.length = 0;
+    clearTimeout(hashT);
+    clearTimeout(tuneT);
+    if (sh.raf) { cancelAnimationFrame(sh.raf); sh.raf = 0; }
+    try { audio.pause(); } catch {}
+    A.destroy();
+    if (window.__atlas === api) delete window.__atlas;
+  }
+  const api = { A, state, adapter: AD, get all() { return all; }, get result() { return result; }, audio, select, run, setView, setLens, setLayout, setTheme, setFacet, setProject, toggleDissect, clearDissect, openLightbox, setLibMode, openSort, closeSort, setMenuPanel, sheetTo, modelReady, addMine, startRadio, toggleLane, destroy };
   window.__atlas = api;
   return api;
 }
