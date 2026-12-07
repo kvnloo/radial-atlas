@@ -874,7 +874,7 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
       return l < m ? x + (m - l) : l + w > W - m ? x - (l + w - (W - m)) : x; };
     for (const n of order) {
       const a = (n.al ?? 1) * clamp(gr4(n.level) * 1.2 - 0.2, 0, 1) * fo;
-      const minS = layoutMode === "radial" ? [0, 0, 0.42, 0.95][n.level] : [0, 0, 0.28, 0.45][n.level];
+      const minS = layoutMode === "radial" ? [0, 0, 0.42, 0.95][n.level] : [0, 0, 0.24, 0.34][n.level];
       const fade = clamp((se - minS) / (minS * 0.35 + 0.05), 0, 1);
       // group names are the legend (M3): they hold through the dance and, off-screen, pin to the nearest edge as a compass tag
       const k = n.level === 1 ? Math.max(lblK, 0.9) : lblK;

@@ -220,12 +220,16 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
 
   // --- layouts, themes, facets, dissect, metro breadcrumb & lightbox ---------------------------------------
   let fmOpen = false;
+  const CMD_MENU = !!AD.commandMenu;
+  const DEF_THEME = AD.defaultTheme === "light" ? "light" : "dark";
+  const LAYOUT_WORDS = { radial: "Radial", tree: "Tree", wall: "Wall" };
   function setTheme(t) {
     const next = t === "light" ? "light" : "dark";
     state.theme = next; store.set("theme", next);
     document.documentElement.dataset.theme = next;
     A.setTheme(next);
     const btn = $("#theme"); if (btn) { btn.setAttribute("aria-pressed", String(next === "light")); btn.textContent = next === "light" ? "☀" : "◐"; }
+    if (CMD_MENU) { renderChips(); if (sm.open && !sm.held) renderCommandMenu(); }
   }
   function setLayout(mode, save = true) {
     if (!LAYOUTS.includes(mode)) return;
@@ -233,6 +237,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     A.setLayoutMode(mode, true);
     document.querySelectorAll("#modes [data-layout]").forEach((b) => { const on = b.dataset.layout === mode; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
     syncCrossLinks(); renderMetro();
+    if (CMD_MENU) { renderChips(); if (sm.open && !sm.held) renderCommandMenu(); }
     if (save) { haptic("touch"); saveHash(); }
   }
   $("#modes")?.addEventListener("click", (e) => { const b = e.target.closest("[data-layout]"); if (b) setLayout(b.dataset.layout); });
@@ -242,17 +247,18 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     state.facet = id && FACETS.some((f) => f.id === id) ? id : null;
     const f = FACETS.find((x) => x.id === state.facet);
     const fn = $("#facetname"), fb = $("#facetbtn");
-    if (fn) fn.textContent = f ? f.name : (AD.facetLabel ?? "Any variable");
+    if (fn) fn.textContent = f ? f.name : (AD.facetLabel ?? "Filter");
     if (fb) fb.classList.toggle("on", !!f);
     closeFacet();
     if (save) { buzz(); toList(); like = null; run({ fly: true }); }
+    if (CMD_MENU && sm.open && !sm.held) renderCommandMenu();
   }
   function openFacet() {
     const menu = $("#facetmenu"); if (!menu) return;
     fmOpen = true;
     const byGrp = new Map();
-    for (const f of FACETS) { const k = f.group ?? "Variables"; (byGrp.get(k) ?? byGrp.set(k, []).get(k)).push(f); }
-    let html = `<button role="menuitem" data-facet="" class="${!state.facet ? "on" : ""}"><b>${esc(AD.facetLabel ?? "Any variable")}</b><small>all ${all.length}</small></button>`;
+    for (const f of FACETS) { const k = f.group ?? "Groups"; (byGrp.get(k) ?? byGrp.set(k, []).get(k)).push(f); }
+    let html = `<button role="menuitem" data-facet="" class="${!state.facet ? "on" : ""}"><b>${esc(AD.facetLabel ?? "Filter")}</b><small>all ${all.length}</small></button>`;
     for (const [g, list] of byGrp) {
       html += `<div class="fm-h">${esc(g)}</div>` + list.map((f) => {
         const cnt = all.reduce((n, t) => n + (f.test(t) ? 1 : 0), 0);
@@ -285,8 +291,9 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
           A.flyToIds([...keep, ...near], 720);
         }
       });
-      if (P) toast(`Project lens: ${P.name}`);
+      if (P) toast(`${AD.menuLabels?.shipToast ?? "Scope"}: ${P.name}`);
     }
+    if (CMD_MENU && sm.open && !sm.held) renderCommandMenu();
   }
 
   function syncCrossLinks() {
@@ -521,12 +528,136 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (save) saveHash();
     if (changed) { atlasIds = ""; run({ fly: false, scroll: true }).then(() => (state.sel ? focusSel(700) : A.fitAll(700))); }
   }
-  const sm = { open: false, held: false, hot: null, t: 0, p0: 0, x: 0, y: 0, down: false };
+  const sm = { open: false, held: false, hot: null, panel: "root", t: 0, p0: 0, x: 0, y: 0, down: false };
+  const ML = { lenses: "Organize by", filter: "Filter", ship: "Projects", scope: "Scope & Motion", ...(AD.menuLabels ?? {}) };
+  function lensRowsHTML() {
+    return LENSES.map((L) => {
+      const s = esc(L.id === "path" ? L.legend ?? AD.levels.slice(0, 2).join(" · ").toLowerCase() : L.legend ?? ""), ink = lensInk(L.id);
+      return `<button role="menuitemradio" aria-checked="${L.id === state.lens}" data-lens="${L.id}" class="${L.id === state.lens ? "on" : ""}" style="--fill:${ink};--glow:${lensGlow(L.id)};--lens:${ink}"><i class="fill"></i><i class="bleed lensink" aria-hidden="true">${s}</i><b>${esc(L.name)}</b><small class="lensink">${s}</small></button>`;
+    }).join("");
+  }
+  function cmdSubHTML(panel) {
+    if (panel === "filter") {
+      const byGrp = new Map();
+      for (const f of FACETS) { const k = f.group ?? "Groups"; (byGrp.get(k) ?? byGrp.set(k, []).get(k)).push(f); }
+      let bodyHtml = `<button role="menuitemradio" aria-checked="${!state.facet}" class="sm-item${!state.facet ? " on" : ""}" data-cmd-facet=""><b>All</b><small>${all.length}</small></button>`;
+      for (const [g, list] of byGrp) {
+        bodyHtml += `<div class="sm-grp">${esc(g)}</div>` + list.map((f) => {
+          const cnt = all.reduce((n, t) => n + (f.test(t) ? 1 : 0), 0);
+          return `<button role="menuitemradio" aria-checked="${state.facet === f.id}" class="sm-item${state.facet === f.id ? " on" : ""}" data-cmd-facet="${esc(f.id)}" style="--fc:${f.color ?? "var(--acc)"}">${f.color ? `<i></i>` : ""}<b>${esc(f.name)}</b><small>${cnt}</small></button>`;
+        }).join("");
+      }
+      return { title: ML.filter, clear: state.facet ? "filter" : "", body: bodyHtml };
+    }
+    if (panel === "ship") {
+      const list = projectList();
+      let bodyHtml = `<button role="menuitemradio" aria-checked="${!state.project}" class="sm-item${!state.project ? " on" : ""}" data-cmd-project=""><b>All</b><small>${all.length}</small></button>`;
+      bodyHtml += list.map((p) => {
+        const cnt = p.itemIds?.length ?? 0;
+        return `<button role="menuitemradio" aria-checked="${state.project === p.id}" class="sm-item sm-proj${state.project === p.id ? " on" : ""}" data-cmd-project="${esc(p.id)}" style="--fc:${p.color ?? "var(--acc)"}">${p.color ? `<i></i>` : ""}<span class="sm-pt"><b>${esc(p.name)}</b>${p.repo || p.desc ? `<small>${esc(p.repo ?? p.desc)}</small>` : ""}</span><small>${cnt}</small></button>`;
+      }).join("");
+      return { title: ML.ship, clear: state.project ? "ship" : "", body: bodyHtml };
+    }
+    if (panel === "scope") {
+      const hasAny = state.picksOnly || state.pins.size || state.facet || state.project || state.layout !== DEF_LAYOUT || state.theme !== DEF_THEME || otherFilters() > 0;
+      const bodyHtml = `<button role="menuitemcheckbox" aria-checked="${state.picksOnly}" class="sm-item${state.picksOnly ? " on" : ""}" data-cmd-picks="1"><b>${esc(PICKS.label)} only</b><small>${state.picks.size}</small></button>` +
+        (AD.pins ?? []).map((P) => `<button role="menuitemcheckbox" aria-checked="${state.pins.has(P.id)}" class="sm-item${state.pins.has(P.id) ? " on" : ""}" data-cmd-pin="${esc(P.id)}"><b>${esc(P.label)}</b><small>${all.reduce((n, t) => n + (P.test(t) ? 1 : 0), 0)}</small></button>`).join("") +
+        `<div class="sm-grp">Canvas</div>` +
+        `<button role="menuitemcheckbox" aria-checked="${A.motion}" class="sm-item${A.motion ? " on" : ""}" data-cmd-motion="1"><b>Motion & live drift</b><small>${A.motion ? "On" : "Off"}</small></button>` +
+        (hasAny ? `<button role="menuitem" class="sm-item sm-reset" data-cmd-reset="1"><b>Reset all filters & view</b><small>default</small></button>` : "");
+      return { title: ML.scope, clear: "", body: bodyHtml };
+    }
+    return { title: "", clear: "", body: "" };
+  }
+  function renderCommandMenu() {
+    const f = FACETS.find((x) => x.id === state.facet);
+    const prList = projectList(), pr = prList.find((x) => x.id === state.project);
+    const scopeActive = (state.picksOnly ? 1 : 0) + state.pins.size;
+    const scopeSum = [scopeActive ? `${scopeActive} on` : null, A.motion ? "Motion on" : "Motion off"].filter(Boolean).join(" · ");
+    const drills = [
+      FACETS.length ? `<button role="menuitem" class="sm-drill${f ? " active" : ""}" data-cmd-drill="filter"><b>${esc(ML.filter)}</b><span class="sm-val">${esc(f ? f.name : "All")}<em>›</em></span></button>` : "",
+      prList.length ? `<button role="menuitem" class="sm-drill${pr ? " active" : ""}" data-cmd-drill="ship"><b>${esc(ML.ship)}</b><span class="sm-val">${esc(pr ? pr.name : "All")}<em>›</em></span></button>` : "",
+      `<button role="menuitem" class="sm-drill${scopeActive ? " active" : ""}" data-cmd-drill="scope"><b>${esc(ML.scope)}</b><span class="sm-val">${esc(scopeSum)}<em>›</em></span></button>`,
+    ].filter(Boolean).join("");
+    const segView = LAYOUTS.length > 1
+      ? `<div class="sm-row"><span class="sm-rl">View</span><div class="sm-seg" role="group" aria-label="Canvas layout">${LAYOUTS.map((m) => `<button type="button" role="menuitemradio" aria-checked="${state.layout === m}" data-cmd-layout="${esc(m)}" class="${state.layout === m ? "on" : ""}">${esc(LAYOUT_WORDS[m] ?? m)}</button>`).join("")}</div></div>`
+      : "";
+    const segTheme = AD.themes !== false && AD.themes != null
+      ? `<div class="sm-row"><span class="sm-rl">Theme</span><div class="sm-seg" role="group" aria-label="Color theme"><button type="button" role="menuitemradio" aria-checked="${state.theme === "dark"}" data-cmd-theme="dark" class="${state.theme === "dark" ? "on" : ""}">Dark</button><button type="button" role="menuitemradio" aria-checked="${state.theme === "light"}" data-cmd-theme="light" class="${state.theme === "light" ? "on" : ""}">Paper</button></div></div>`
+      : "";
+    const sub = sm.panel !== "root" ? cmdSubHTML(sm.panel) : { title: "", clear: "", body: "" };
+    const existingSub = sortMenu.classList.contains("cmd") ? sortMenu.querySelector(".sm-sub") : null;
+    const existingRoot = sortMenu.classList.contains("cmd") ? sortMenu.querySelector(".sm-root") : null;
+    if (existingSub && existingRoot && sm.panel !== "root") {
+      existingRoot.setAttribute("aria-hidden", "true");
+      existingRoot.inert = true;
+      existingSub.setAttribute("aria-hidden", "false");
+      existingSub.inert = false;
+      existingSub.innerHTML = `<div class="sm-sub-body">${sub.body}</div>
+        <div class="sm-backbar">
+          <button type="button" class="sm-back" data-cmd-back="1">‹ Back · ${esc(sub.title)}</button>
+          ${sub.clear ? `<button type="button" class="sm-clr" data-cmd-clear="${esc(sub.clear)}">Clear</button>` : ""}
+        </div>`;
+      void sortMenu.offsetWidth;
+      sortMenu.classList.add("in-sub");
+      return;
+    }
+    if (existingSub && existingRoot && sm.panel === "root" && sortMenu.classList.contains("in-sub")) {
+      existingSub.setAttribute("aria-hidden", "true");
+      existingSub.inert = true;
+      existingRoot.setAttribute("aria-hidden", "false");
+      existingRoot.inert = false;
+      sortMenu.classList.remove("in-sub");
+      existingRoot.innerHTML = `<div class="sm-drills">${drills}</div>
+        ${segView || segTheme ? `<div class="sm-inline">${segView}${segTheme}</div>` : ""}
+        <div class="sm-sec">${esc(ML.lenses)}</div>
+        <div class="sm-lenses">${lensRowsHTML()}</div>`;
+      const onB = existingRoot.querySelector(".sm-lenses button.on");
+      if (onB) bloom(onB, true);
+      return;
+    }
+    sortMenu.classList.add("cmd");
+    sortMenu.classList.toggle("in-sub", sm.panel !== "root");
+    sortMenu.innerHTML = `<div class="sm-track">
+      <div class="sm-pane sm-root"${sm.panel !== "root" ? ' aria-hidden="true" inert' : ""}>
+        <div class="sm-drills">${drills}</div>
+        ${segView || segTheme ? `<div class="sm-inline">${segView}${segTheme}</div>` : ""}
+        <div class="sm-sec">${esc(ML.lenses)}</div>
+        <div class="sm-lenses">${lensRowsHTML()}</div>
+      </div>
+      <div class="sm-pane sm-sub"${sm.panel === "root" ? ' aria-hidden="true" inert' : ' aria-hidden="false"'}>
+        <div class="sm-sub-body">${sub.body}</div>
+        <div class="sm-backbar">
+          <button type="button" class="sm-back" data-cmd-back="1">‹ Back · ${esc(sub.title)}</button>
+          ${sub.clear ? `<button type="button" class="sm-clr" data-cmd-clear="${esc(sub.clear)}">Clear</button>` : ""}
+        </div>
+      </div>
+    </div>`;
+    const onB = sortMenu.querySelector(".sm-lenses button.on");
+    if (onB) bloom(onB, true);
+  }
+  function setMenuPanel(panel) {
+    const kbd = sortMenu.matches(":focus-within");
+    sm.panel = panel;
+    if (sm.open && !sm.held && CMD_MENU) {
+      renderCommandMenu();
+      if (kbd) sortMenu.querySelector(panel === "root" ? ".sm-root button" : ".sm-sub button")?.focus?.({ preventScroll: true });
+    }
+  }
   function openSort(held) {
-    sm.open = true; sm.held = held; sm.hot = null;
-    sortMenu.innerHTML = LENSES.map((L) => { const s = esc(L.id === "path" ? L.legend ?? AD.levels.slice(0, 2).join(" · ").toLowerCase() : L.legend ?? ""), ink = lensInk(L.id);
-      return `<button role="menuitem" data-lens="${L.id}" class="${L.id === state.lens ? "on" : ""}" style="--fill:${ink};--glow:${lensGlow(L.id)};--lens:${ink}"><i class="fill"></i><i class="bleed lensink" aria-hidden="true">${s}</i><b>${esc(L.name)}</b><small class="lensink">${s}</small></button>`; }).join("");
-    sortMenu.hidden = false; sortMenu.classList.remove("picking"); const onB = sortMenu.querySelector("button.on"); if (onB) bloom(onB, true); void sortMenu.offsetWidth; sortMenu.classList.add("on"); sortBtn.classList.add("open"); haptic(held ? "press" : "select");
+    const kbd = sortBtn.matches(":focus-visible");
+    sm.open = true; sm.held = held; sm.hot = null; sm.panel = "root";
+    if (CMD_MENU && !held) {
+      renderCommandMenu();
+    } else {
+      sortMenu.classList.remove("cmd", "in-sub");
+      sortMenu.innerHTML = lensRowsHTML();
+    }
+    sortMenu.hidden = false; sortMenu.classList.remove("picking");
+    const onB = sortMenu.querySelector("button[data-lens].on"); if (onB) bloom(onB, true);
+    void sortMenu.offsetWidth; sortMenu.classList.add("on"); sortBtn.classList.add("open"); sortBtn.setAttribute("aria-expanded", "true");
+    if (!held && kbd) sortMenu.querySelector(".sm-root button, [data-lens]")?.focus?.({ preventScroll: true });
+    haptic(held ? "press" : "select");
   }
   // The chosen sort's colour bleeds out of its coloured subtext and becomes the row's glass fill (transform only).
   function bloom(b, still = false) {
@@ -544,13 +675,20 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (b) { b.classList.add("hot"); if (!b.classList.contains("on")) bloom(b); haptic("detent"); }
   }
   const pickLens = (b, then) => setTimeout(() => { closeSort(); then(); }, 260);
-  function closeSort() { sm.open = false; sm.hot = null; sortMenu.classList.remove("on"); sortBtn.classList.remove("open"); setTimeout(() => { if (!sm.open) sortMenu.hidden = true; }, 180); }
+  function closeSort(restoreFocus = false) {
+    const inside = sortMenu.contains(document.activeElement);
+    sm.open = false; sm.hot = null; sm.panel = "root";
+    sortMenu.classList.remove("on", "in-sub"); sortBtn.classList.remove("open"); sortBtn.setAttribute("aria-expanded", "false");
+    if (restoreFocus || inside) sortBtn.focus?.({ preventScroll: true });
+    setTimeout(() => { if (!sm.open) sortMenu.hidden = true; }, 180);
+  }
   const hotAt = (x, y) => lightRow(document.elementFromPoint(x, y)?.closest?.("#sortmenu [data-lens]") ?? null);
   const AWAY = 24, outBy = (r, x, y) => Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
   const away = (x, y) => Math.min(outBy(sortMenu.getBoundingClientRect(), x, y), outBy(sortBtn.getBoundingClientRect(), x, y)) > AWAY;
   sortBtn.addEventListener("pointerdown", (e) => {
     if (e.button > 0) return; sm.down = true; sm.x = e.clientX; sm.y = e.clientY; sm.p0 = e.pressure; sm.fired = false;
-    sortBtn.setPointerCapture(e.pointerId); sortBtn.classList.add("arming");
+    try { sortBtn.setPointerCapture(e.pointerId); } catch {}
+    sortBtn.classList.add("arming");
     sm.a = setTimeout(() => sm.down && pressRing.arm(sm.x, sm.y), 110);
     sm.t = setTimeout(() => { sm.fired = true; pressRing.fire(); if (sm.open) closeSort(); openSort(true); }, HOLD);
   });
@@ -570,7 +708,32 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   sortBtn.addEventListener("pointerup", sortUp); sortBtn.addEventListener("pointercancel", sortUp);
   sortBtn.addEventListener("contextmenu", (e) => e.preventDefault());
   sortMenu.addEventListener("pointerdown", (e) => { const b = e.target.closest("[data-lens]"); if (b) lightRow(b); });
-  sortMenu.addEventListener("click", (e) => { const b = e.target.closest("[data-lens]"); if (!b) return; if (b !== sm.hot) lightRow(b); pickLens(b, () => { if (b.dataset.lens !== state.lens) { haptic("keep"); setLens(b.dataset.lens); } }); });
+  // Swipe right inside a sub-panel returns to root cleanly on touch screens.
+  { let sx0 = null, sy0 = 0;
+    sortMenu.addEventListener("touchstart", (e) => { if (sm.panel !== "root") { sx0 = e.touches[0].clientX; sy0 = e.touches[0].clientY; } else sx0 = null; }, { passive: true });
+    sortMenu.addEventListener("touchend", (e) => { if (sx0 === null) return; const dx = e.changedTouches[0].clientX - sx0, dy = e.changedTouches[0].clientY - sy0; sx0 = null; if (dx > 44 && dx > 1.5 * Math.abs(dy)) { buzz(); setMenuPanel("root"); } }, { passive: true }); }
+  sortMenu.addEventListener("click", (e) => {
+    const drill = e.target.closest("[data-cmd-drill]"); if (drill) { buzz(); setMenuPanel(drill.dataset.cmdDrill); return; }
+    if (e.target.closest("[data-cmd-back]")) { buzz(); setMenuPanel("root"); return; }
+    const clr = e.target.closest("[data-cmd-clear]"); if (clr) { if (clr.dataset.cmdClear === "filter") setFacet(null); if (clr.dataset.cmdClear === "ship") setProject(null); return; }
+    const lay = e.target.closest("[data-cmd-layout]"); if (lay) { setLayout(lay.dataset.cmdLayout); return; }
+    const thm = e.target.closest("[data-cmd-theme]"); if (thm) { buzz(); setTheme(thm.dataset.cmdTheme); return; }
+    const fc = e.target.closest("[data-cmd-facet]"); if (fc) { setFacet(fc.dataset.cmdFacet || null); closeSort(); return; }
+    const pr = e.target.closest("[data-cmd-project]"); if (pr) { setProject(pr.dataset.cmdProject || null); closeSort(); return; }
+    if (e.target.closest("[data-cmd-picks]")) { buzz(); state.picksOnly = !state.picksOnly; toList(); like = null; run({ fly: true }); renderCommandMenu(); return; }
+    const pin = e.target.closest("[data-cmd-pin]"); if (pin) { buzz(); toggle(state.pins, pin.dataset.cmdPin); toList(); like = null; run({ fly: true }); renderCommandMenu(); return; }
+    if (e.target.closest("[data-cmd-motion]")) { $("#motion")?.click(); renderCommandMenu(); return; }
+    if (e.target.closest("[data-cmd-reset]")) {
+      buzz(); state.facet = null; state.project = null; state.picksOnly = false; state.pins.clear();
+      for (const [, v] of state.gs) v.clear();
+      if (state.layout !== DEF_LAYOUT) setLayout(DEF_LAYOUT, false);
+      if (state.theme !== DEF_THEME) setTheme(DEF_THEME);
+      like = null; run({ fly: true }); closeSort(); toast("Reset to default view"); return;
+    }
+    const b = e.target.closest("[data-lens]"); if (!b) return;
+    if (b !== sm.hot) lightRow(b);
+    pickLens(b, () => { if (b.dataset.lens !== state.lens) { haptic("keep"); setLens(b.dataset.lens); } });
+  });
   document.addEventListener("pointerdown", (e) => { if (sm.open && !e.target.closest("#sortmenu, #sortbtn")) closeSort(); }, true);
 
   function renderChips() {
@@ -581,6 +744,23 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     chips.innerHTML = O.groups.filter((G) => n[G.id]).map((G) => `<button class="chip feel ${on.has(G.id) ? "on" : ""}" data-g="${esc(G.id)}" style="--c:${G.night}"><i></i>${esc(G.name)}<small>${n[G.id]}</small></button>`).join("") +
       (other ? `<button class="chip x" data-other="1" title="Filters set under other sorts">+${other}<span>×</span></button>` : "");
     const prList = projectList();
+    if (CMD_MENU) {
+      // Ephemeral active-state pills only (T3): data filters always take priority over view/theme overrides.
+      const active = [];
+      if (state.facet) { const f = FACETS.find((x) => x.id === state.facet); if (f) active.push({ k: "facet", label: f.name }); }
+      if (state.project) { const p = prList.find((x) => x.id === state.project); if (p) active.push({ k: "project", label: p.name }); }
+      if (state.picksOnly) active.push({ k: "picks", label: `${PICKS.label} ${state.picks.size}` });
+      for (const P of AD.pins ?? []) if (state.pins.has(P.id)) active.push({ k: `pin:${P.id}`, label: P.label });
+      if (state.layout !== DEF_LAYOUT) active.push({ k: "layout", label: LAYOUT_WORDS[state.layout] ?? state.layout });
+      if (state.theme !== DEF_THEME) active.push({ k: "theme", label: state.theme === "light" ? "Paper" : "Dark" });
+      const dot = $("#sortdot"); if (dot) dot.hidden = active.length === 0;
+      const shown = active.slice(0, 2), hidden = active.slice(2);
+      const ephemHTML = shown.map((a) => `<button class="chip x ephem" data-ephem="${esc(a.k)}" title="Clear ${esc(a.label)}">${esc(a.label)}<span>×</span></button>`).join("") +
+        (hidden.length > 0 ? `<button class="chip x ephem" data-ephem="overflow" data-ephem-keys="${esc(hidden.map((a) => a.k).join(","))}" title="Clear ${esc(hidden.map((a) => a.label).join(", "))}">+${hidden.length}<span>×</span></button>` : "");
+      const dxHTML = AD.dissect && state.dissect.size ? `<button class="chip dxchip on" data-go-dissect="1" title="Open Dissect comparison">Dissect<small>${state.dissect.size}</small></button>` : "";
+      $("#pins").innerHTML = dxHTML + ephemHTML;
+      return;
+    }
     $("#pins").innerHTML = `<button class="chip ${state.picksOnly ? "on" : ""}" data-picks="1" aria-label="${esc(PICKS.title)}" title="${esc(PICKS.title)}">${esc(PICKS.label)}<small>${state.picks.size}</small></button>` +
       (AD.dissect && state.dissect.size ? `<button class="chip dxchip on" data-go-dissect="1" title="Open Dissect comparison">Dissect<small>${state.dissect.size}</small></button>` : "") +
       (prList.length ? `<select class="chip projsel${state.project ? " on" : ""}" data-projpick aria-label="Filter by project lens"><option value="">Project: all</option>${prList.map((p) => `<option value="${esc(p.id)}"${state.project === p.id ? " selected" : ""}>${esc(p.name)}</option>`).join("")}</select>` : "") +
@@ -590,6 +770,30 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (e.target.closest("[data-projpick]")) return;
     const b = e.target.closest(".chip"); if (!b) return; buzz();
     if (b.dataset.goDissect) { setView("dissect"); if (!wide() && sh.target === "peek") sheetTo("half"); return; }
+    if (b.dataset.ephem) {
+      const k = b.dataset.ephem;
+      if (k === "layout") { setLayout(DEF_LAYOUT); return; }
+      if (k === "theme") { setTheme(DEF_THEME); return; }
+      if (k === "facet") { setFacet(null); return; }
+      if (k === "project") { setProject(null); return; }
+      if (k === "picks") { state.picksOnly = false; run({ fly: true }); return; }
+      if (k.startsWith("pin:")) { state.pins.delete(k.slice(4)); run({ fly: true }); return; }
+      if (k === "overflow") {
+        const keys = (b.dataset.ephemKeys ?? "").split(",").filter(Boolean);
+        let needRun = false;
+        for (const ok of keys) {
+          if (ok === "facet") { state.facet = null; syncFacetBtn(); needRun = true; }
+          else if (ok === "project") { state.project = null; needRun = true; }
+          else if (ok === "picks") { state.picksOnly = false; needRun = true; }
+          else if (ok.startsWith("pin:")) { state.pins.delete(ok.slice(4)); needRun = true; }
+          else if (ok === "layout" && state.layout !== DEF_LAYOUT) setLayout(DEF_LAYOUT, false);
+          else if (ok === "theme" && state.theme !== DEF_THEME) setTheme(DEF_THEME);
+        }
+        if (needRun) { like = null; run({ fly: true }); }
+        else renderChips();
+        return;
+      }
+    }
     toList();
     if (b.dataset.g) toggleGroup(b.dataset.g);
     if (b.dataset.other) { for (const [k, v] of state.gs) if (k !== state.lens) v.clear(); }
@@ -1262,7 +1466,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (fresh) nowPlaying(t);
     if (fresh && !reduced && !pt.classList.contains("sw-l") && !pt.classList.contains("sw-r")) { pt.classList.remove("in"); void pt.offsetWidth; pt.classList.add("in"); }
     pt.innerHTML = t ? `<b>${esc(t.name)}</b><small>${esc(AD.playerSub?.(t) ?? t.sub ?? "")}</small>` : state.mapFeel && lit ? `<b>${lit.toLocaleString()} ${esc(grp(state.mapFeel)?.name ?? "")}</b><small>${esc(AD.emptyTitle ?? "tap a dot")}</small>` : `<b>${esc(AD.emptyTitle ?? "Tap a dot")}</b><small>${esc(AD.tapHint ?? "to open it")}</small>`;
-    $("#pm").innerHTML = t ? (AD.playerMeta?.(t) ?? []).filter(Boolean).map((x, i) => `<span${i === 0 ? ' class="f"' : ""}>${i === 0 ? "<i></i>" : ""}${esc(x)}</span>`).join("") + (t.media?.dur ? `<span>${mmss(t.media.dur)}</span>` : "") : `<span>${esc(AD.idleHint ?? "Drag the map to wander · search a vibe")}</span>`;
+    $("#pm").innerHTML = t ? (AD.playerMeta?.(t) ?? []).filter(Boolean).map((x, i) => `<span${i === 0 ? ' class="f"' : ""}>${i === 0 ? "<i></i>" : ""}${esc(x)}</span>`).join("") + (t.media?.dur ? `<span>${mmss(t.media.dur)}</span>` : "") : `<span>${esc(AD.idleHint ?? "Drag the map to wander · tap a dot to inspect")}</span>`;
     const pp = $("#pp"), paused = audio.paused; if (pp) { pp.innerHTML = paused ? ICON.play : ICON.pause; pp.setAttribute("aria-label", paused ? "Play" : "Pause"); }
     $("#ph").classList.toggle("on", !!t && state.picks.has(t.id));
     const pdx = $("#pdx"); if (pdx) { pdx.classList.toggle("on", !!t && state.dissect.has(t.id)); pdx.disabled = !t; }
@@ -1335,7 +1539,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   $("#live").onclick = () => { buzz(); setView("community"); };
   { const mb = $("#motion"), on = store.get("motion", true) !== false;
     const set = (v) => { A.setMotion(v); mb.setAttribute("aria-pressed", String(v)); store.set("motion", !!v); };
-    set(on); mb.hidden = reduced;
+    set(on); mb.hidden = reduced || CMD_MENU;
     mb.onclick = () => { const v = !A.motion; set(v); haptic("select"); toast(v ? "Motion on · labels hide while the map moves" : "Motion off · labels stay"); }; }
   body.addEventListener("submit", async (e) => {
     if (e.target.id !== "pub") return; e.preventDefault();
@@ -1353,6 +1557,21 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
   }
   addEventListener("keydown", (e) => {
     if (e.target === q || e.target.closest?.("textarea, input, select")) return;
+    if (sm.open) {
+      if (e.key === "Escape") { e.preventDefault(); if (sm.panel !== "root") setMenuPanel("root"); else closeSort(true); return; }
+      if (e.key === "ArrowLeft" && sm.panel !== "root") { e.preventDefault(); setMenuPanel("root"); return; }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const pane = sortMenu.querySelector(sm.panel === "root" ? ".sm-root" : ".sm-sub") ?? sortMenu;
+        const btns = [...pane.querySelectorAll("button:not([disabled])")];
+        if (btns.length) {
+          e.preventDefault();
+          const i = btns.indexOf(document.activeElement);
+          const next = e.key === "ArrowDown" ? (i < 0 ? 0 : (i + 1) % btns.length) : (i < 0 ? btns.length - 1 : (i - 1 + btns.length) % btns.length);
+          btns[next]?.focus();
+          return;
+        }
+      }
+    }
     if (e.key === "/") { e.preventDefault(); q.focus(); }
     if (e.key === " " && MEDIA) { e.preventDefault(); togglePlay(); }
     if (e.key === "t" && AD.themes !== false && AD.themes != null) setTheme(state.theme === "dark" ? "light" : "dark");
@@ -1545,7 +1764,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (!cast.isTV && pendingRoom && /^[a-z0-9]{6}$/i.test(pendingRoom)) joinPrompt(pendingRoom.toLowerCase());
     social.join(() => ({ track: state.sel, playing: !audio.paused })).then(async () => { const back = await social.syncLikes(new Set(store.get("picks", []))); if (back.length) { back.forEach((id) => state.picks.add(id)); store.set("picks", [...state.picks]); renderChips(); } renderBody(false); });
   }
-  const api = { A, state, adapter: AD, get all() { return all; }, get result() { return result; }, audio, select, run, setView, setLens, setLayout, setTheme, setFacet, setProject, toggleDissect, clearDissect, openLightbox, setLibMode, sheetTo, modelReady, addMine, startRadio, toggleLane };
+  const api = { A, state, adapter: AD, get all() { return all; }, get result() { return result; }, audio, select, run, setView, setLens, setLayout, setTheme, setFacet, setProject, toggleDissect, clearDissect, openLightbox, setLibMode, openSort, closeSort, setMenuPanel, sheetTo, modelReady, addMine, startRadio, toggleLane };
   window.__atlas = api;
   return api;
 }

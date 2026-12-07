@@ -16,29 +16,30 @@ export function shellHTML(A) {
   const V = { track: "Track", similar: "Similar", library: "Library", dissect: "Dissect", portfolio: "Portfolio", ask: "Ask", community: "Community", ...(A.views ?? {}) };
   const TABS = tabsOf(A);
   const noun = A.noun?.[0] ?? "item", media = A.media !== false; // media: false -> no transport at all
-  const layouts = Array.isArray(A.layouts) && A.layouts.length > 1 ? A.layouts : null;
-  const defLayout = A.defaultLayout ?? layouts?.[0] ?? "radial";
-  const hasFacets = Array.isArray(A.facets) && A.facets.length > 0;
+  const cmdMenu = !!A.commandMenu;
+  const layouts = !cmdMenu && Array.isArray(A.layouts) && A.layouts.length > 1 ? A.layouts : null;
+  const defLayout = A.defaultLayout ?? A.layouts?.[0] ?? "radial";
+  const hasFacets = !cmdMenu && Array.isArray(A.facets) && A.facets.length > 0;
   const hasDissect = !!A.dissect;
   const hasLightbox = !!A.lightbox;
-  const hasTheme = A.themes !== false && A.themes != null;
+  const hasTheme = !cmdMenu && A.themes !== false && A.themes != null;
   return `<canvas id="atlas" aria-label="${esc(A.ariaMap ?? `${A.title}: every ${noun} filed by ${A.levels.slice(0, 3).join(", ").toLowerCase()}`)}"></canvas>
-<header class="top">
+<header class="top${cmdMenu ? " calm" : ""}">
   <div class="row1">
     <a class="brand" href="./"><span class="dot"></span><b>${esc(A.title)}</b><small id="count"></small></a>
     ${layouts ? `<div id="modes" class="modes" role="group" aria-label="Canvas layout">${layouts.map((m) => `<button type="button" data-layout="${esc(m)}" class="${m === defLayout ? "on" : ""}" aria-pressed="${m === defLayout}">${esc(LAYOUT_LABELS[m] ?? m)}</button>`).join("")}</div>` : ""}
     <button id="live" class="live" hidden aria-label="Community: who is here"></button>
     ${hasTheme ? `<button id="theme" class="theme-btn" type="button" aria-label="Toggle dark and light theme" title="Toggle theme (t)">◐</button>` : ""}
-    <button id="motion" class="motion" aria-pressed="true" aria-label="${esc(A.motionLabel ?? "Map moves with what plays")}"><svg viewBox="0 0 20 20"><path d="M2 10c2-5 4-5 6 0s4 5 6 0 3-4 4-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><span>Motion</span></button>
+    <button id="motion" class="motion" ${cmdMenu ? "hidden" : ""} aria-pressed="true" aria-label="${esc(A.motionLabel ?? "Map moves with what plays")}"><svg viewBox="0 0 20 20"><path d="M2 10c2-5 4-5 6 0s4 5 6 0 3-4 4-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><span>Motion</span></button>
   </div>
 </header>
 ${A.metroCard ? `<aside id="metro" class="metro" aria-label="Focused taxonomy path" hidden></aside>` : ""}
-<div id="rail" class="rail">
+<div id="rail" class="rail${cmdMenu ? " cmdrail" : ""}">
   <div class="railrow">
-    <button id="sortbtn" class="sortbtn" aria-haspopup="menu" aria-label="Sort the atlas by"><span class="sk">Sort</span><b id="sortname"></b><svg viewBox="0 0 10 10"><path d="M2 6.5 5 3.5l3 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
-    ${hasFacets ? `<button id="facetbtn" class="facetbtn" type="button" aria-haspopup="menu" aria-label="Filter by variable"><b id="facetname">${esc(A.facetLabel ?? "Any variable")}</b><svg viewBox="0 0 10 10"><path d="M2 3.5 5 6.5l3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>` : ""}
+    <button id="sortbtn" class="sortbtn" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(cmdMenu ? "Organize, view, and filter" : "Sort the atlas by")}"><span class="sk">${esc(cmdMenu ? (A.menuPillLabel ?? "Atlas") : "Sort")}</span><b id="sortname"></b><i id="sortdot" class="sdot" hidden></i><svg viewBox="0 0 10 10"><path d="M2 6.5 5 3.5l3 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
+    ${hasFacets ? `<button id="facetbtn" class="facetbtn" type="button" aria-haspopup="menu" aria-label="Filter"><b id="facetname">${esc(A.facetLabel ?? "Filter")}</b><svg viewBox="0 0 10 10"><path d="M2 3.5 5 6.5l3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>` : ""}
     <div class="filt"><nav id="chips" class="chips" aria-label="Filter"></nav></div>
-    <nav id="pins" class="chips pins" aria-label="Pinned filters"></nav>
+    <nav id="pins" class="chips pins" aria-label="Active filters"></nav>
   </div>
   <div id="sortmenu" class="sortmenu" role="menu" hidden></div>
   ${hasFacets ? `<div id="facetmenu" class="facetmenu" role="menu" hidden></div>` : ""}
@@ -48,7 +49,7 @@ ${A.metroCard ? `<aside id="metro" class="metro" aria-label="Focused taxonomy pa
   <div class="dock">
     <div class="search">
       <svg viewBox="0 0 20 20" class="mag"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M13 13l4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-      <input id="q" type="search" placeholder="${esc(A.searchPlaceholder ?? "Search a vibe…")}" autocomplete="off" enterkeyhint="search" spellcheck="false" />
+      <input id="q" type="search" placeholder="${esc(A.searchPlaceholder ?? "Search…")}" autocomplete="off" enterkeyhint="search" spellcheck="false" />
       <span id="ai" class="ai" data-state="idle" title="Semantic search loads when you search">AI</span>
       <button id="clear" aria-label="Clear">×</button>
     </div>
