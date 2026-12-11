@@ -18,7 +18,7 @@
   },
   "scripts": {
     "test": "node --test --test-timeout=60000 test/*.test.mjs",
-    "e2e": "node test/e2e/demo.e2e.mjs && node test/e2e/briefing.e2e.mjs",
+    "e2e": "node test/e2e/demo.e2e.mjs && node test/e2e/briefing.e2e.mjs && node test/e2e/film.e2e.mjs",
     "demo": "node examples/demo/build.mjs && node tools/bundle.mjs examples/demo .demo-out && node tools/serve.mjs .demo-out 8800"
   },
   "devDependencies": {

@@ -24,6 +24,7 @@ export const ENGINE_MODULES = Object.freeze([
   "src/core/beats.js",
   "src/core/browse.js",
   "src/core/color.js",
+  "src/core/film.js",
   "src/core/graph.js",
   "src/core/hash.js",
   "src/core/layout.js",

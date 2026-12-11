@@ -26,6 +26,7 @@ import { sseReader, formatAnswer } from "../ui/ask.js";
 import { sectionsHTML, sectionHTML, headerHTML, safeHref, link } from "../ui/briefing.js";
 import { portfolioModel, nextSort } from "../core/portfolio.js";
 import { snapOnSelect, inAppSlug } from "../core/sheet.js";
+import { createRowEntrance, filmSettled, filmMode } from "../core/film.js";
 
 export async function createAtlasApp({ root = document.body, adapter: AD, base = null } = {}) {
   const bad = validateAdapter(AD); if (bad.length) throw new Error("adapter: " + bad.join("; "));
@@ -893,10 +894,11 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     pause: `<svg viewBox="0 0 20 20"><rect x="5" y="4.5" width="3.4" height="11" rx="1" fill="currentColor"/><rect x="11.6" y="4.5" width="3.4" height="11" rx="1" fill="currentColor"/></svg>`,
     heart: `<svg viewBox="0 0 20 20"><path d="M10 16.5s-6-3.7-6-8.2A3.3 3.3 0 0 1 10 6a3.3 3.3 0 0 1 6 2.3c0 4.5-6 8.2-6 8.2z" fill="currentColor"/></svg>`,
   };
-  let rowN = 0, animateRows = true;
+  // Only rows that were not already on screen rise in; a filter toggle that keeps a row keeps it still (no blank flash).
+  const entrance = createRowEntrance({ max: 14 });
   const rowSub = (t) => AD.rowSub?.(t) ?? t.sub ?? "";
   const rowHTML = (t, i, reason) => {
-    const playing = state.sel === t.id && !audio.paused, n = rowN++, r = reason ?? why.get(t.id), dx = state.dissect.has(t.id);
+    const playing = state.sel === t.id && !audio.paused, n = entrance.next(t.id), r = reason ?? why.get(t.id), dx = state.dissect.has(t.id);
     const thumb = AD.thumbHTML ? AD.thumbHTML(t) : null;
     if (state.view === "library" && state.libMode === "grid" && thumb && !like) {
       return `<button class="gcard ${state.sel === t.id ? "sel" : ""} ${dx ? "dx" : ""}" data-id="${esc(t.id)}" style="--c:${tone(t)}">
@@ -905,7 +907,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
         ${AD.dissect ? `<span class="gdx ${dx ? "on" : ""}" data-dx="${esc(t.id)}" role="button" aria-label="Toggle dissect">${dx ? "✓" : "+"}</span>` : ""}
       </button>`;
     }
-    return `<button class="trk ${state.sel === t.id ? "sel" : ""} ${playing ? "playing" : ""} ${dx ? "dx" : ""} ${n < 14 && animateRows ? "" : "q"}" data-id="${esc(t.id)}" style="--c:${tone(t)};--i:${n};--beat:0.6s">
+    return `<button class="trk ${state.sel === t.id ? "sel" : ""} ${playing ? "playing" : ""} ${dx ? "dx" : ""} ${n >= 0 ? "" : "q"}" data-id="${esc(t.id)}" style="--c:${tone(t)};--i:${Math.max(n, 0)};--beat:0.6s">
     <span class="pl${thumb ? " hasimg" : ""}">${thumb ? thumb : !MEDIA ? `<i class="pd"></i>` : playing ? `<span class="eq"><i></i><i></i><i></i></span>` : ICON.play}</span>
     <span class="tt"><b>${esc(t.name)}</b><small>${esc(rowSub(t))}</small>${r ? `<em class="why">${esc(r)}</em>` : ""}</span>
     <span class="du">${t.media?.dur ? mmss(t.media.dur) : ""}${social.room.streams[t.id] ? `<small title="plays">▶ ${social.compact(social.room.streams[t.id])}</small>` : ""}</span><span class="hv ${state.picks.has(t.id) ? "on" : ""}" data-heart="${esc(t.id)}" role="button" aria-label="Like">${ICON.heart}${social.room.likes[t.id] ? `<small>${social.compact(social.room.likes[t.id])}</small>` : ""}</span></button>`;
@@ -916,7 +918,8 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     return AD.dissect.render(items, { esc, tone, byId, all, graph: A.graph, sel: state.sel && byId.get(state.sel), copy, toast });
   }
   function renderBody(scroll = true) {
-    animateRows = scroll; rowN = 0;
+    const kept = body.dataset.v === state.view ? [...body.querySelectorAll(".trk[data-id], .gcard[data-id]")].map((el) => el.dataset.id) : [];
+    entrance.begin(kept, scroll);
     const hits = result.hits, sel = state.sel && byId.get(state.sel);
     if (state.view === "track" && sel) return paint(AD.briefing ? briefPageHTML(sel) : cardHTML(sel), scroll);
     if (state.view === "dissect") return paint(dissectHTML(), scroll);
@@ -1377,7 +1380,7 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     const sc = e.target.closest("[data-scope]"); if (sc) { e.stopPropagation(); buzz(); const n = A.graph.byId.get(sc.dataset.scope) ?? A.graph.root; A.focus(n.id); renderMetro(n); return showNode(n); }
     const h = e.target.closest("[data-focus]"); if (h) { buzz(); const n = A.graph.byId.get(h.dataset.focus); if (n) { A.focus(n.id); renderMetro(n); } return; }
     const desc = e.target.closest(".desc"); if (desc) return desc.classList.toggle("open");
-    const more = e.target.closest("[data-more]"); if (more) { rowN = 0; const rest = result.hits.filter((x) => grpOf(x.t) === more.dataset.more && !bestIds.has(x.t.id)).slice(result.ranked ? 40 : state.libMode === "grid" ? 48 : 30); more.outerHTML = state.libMode === "grid" && AD.thumbHTML ? `<div class="libgrid">${rest.map((x, i) => rowHTML(x.t, i)).join("")}</div>` : rest.map((x, i) => rowHTML(x.t, i)).join(""); return; }
+    const more = e.target.closest("[data-more]"); if (more) { entrance.begin([], true); const rest = result.hits.filter((x) => grpOf(x.t) === more.dataset.more && !bestIds.has(x.t.id)).slice(result.ranked ? 40 : state.libMode === "grid" ? 48 : 30); more.outerHTML = state.libMode === "grid" && AD.thumbHTML ? `<div class="libgrid">${rest.map((x, i) => rowHTML(x.t, i)).join("")}</div>` : rest.map((x, i) => rowHTML(x.t, i)).join(""); return; }
     const mn = e.target.closest("[data-mine]"); if (mn) { buzz(); return importMenu(); }
     const mp = e.target.closest("[data-mpl]"); if (mp) { buzz(); return playMine(mp.dataset.mpl); }
     const goId = e.target.closest("[data-go]"); if (goId && byId.has(goId.dataset.go)) { buzz(); return select(goId.dataset.go, { fly: true, view: "track" }); }
@@ -1748,6 +1751,26 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (cmd.playing) audio.play().catch(() => {}); else audio.pause();
   }
   if (cast.isTV) document.documentElement.classList.add("tv", "tv-" + cast.tvKind);
+  // ?film=1: a capture run. Looping decorations pause and __atlasWaitSettled() tells the recorder when a frame is final.
+  if (filmMode(location.search)) document.documentElement.classList.add("film");
+  const filmProbe = () => {
+    const f = A.film, anims = document.getAnimations?.() ?? [];
+    const running = anims.filter((a) => a.playState === "running"), loops = running.filter((a) => a.effect?.getComputedTiming?.().endTime === Infinity).length;
+    const cssAnimations = running.length - loops;
+    return { ...f, animating: f.animating || !!sh.raf || cssAnimations > 0, sheet: !!sh.raf, cssAnimations, loops };
+  };
+  function waitSettled({ timeout = 6000, quiet = 2 } = {}) {
+    return new Promise((done) => {
+      const t0 = performance.now(); let q = 0;
+      const tick = () => {
+        const s = filmProbe(); q = filmSettled(s) ? q + 1 : 0;
+        if (q >= quiet) return done(s);
+        if (performance.now() - t0 > timeout) return done({ ...s, timedOut: true });
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
+  }
 
   // --- boot ---------------------------------------------------------------------------------------
   observeRO(() => { measureGeo(); if (!wide() && !sh.drag) sheetTo(sh.target); atlasRefit(); }, $(".top"), $(".dock"), rail);
@@ -1821,9 +1844,11 @@ export async function createAtlasApp({ root = document.body, adapter: AD, base =
     if (sh.raf) { cancelAnimationFrame(sh.raf); sh.raf = 0; }
     try { audio.pause(); } catch {}
     A.destroy();
-    if (window.__atlas === api) delete window.__atlas;
+    if (window.__atlas === api) { delete window.__atlas; delete window.__atlasFilm; delete window.__atlasWaitSettled; }
   }
   const api = { A, state, adapter: AD, get all() { return all; }, get result() { return result; }, audio, select, run, setView, setLens, setLayout, setTheme, setFacet, setProject, toggleDissect, clearDissect, openLightbox, setLibMode, openSort, closeSort, setMenuPanel, sheetTo, modelReady, addMine, startRadio, toggleLane, destroy };
   window.__atlas = api;
+  Object.defineProperty(window, "__atlasFilm", { configurable: true, get: filmProbe });
+  window.__atlasWaitSettled = waitSettled;
   return api;
 }
