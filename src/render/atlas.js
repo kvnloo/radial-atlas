@@ -5,6 +5,7 @@
 import { atlasLayout } from "../core/layout.js";
 import { shade } from "../core/color.js";
 import { seedOf, tuft, zoomDamp } from "../core/motion.js";
+import { layoutMorphScale } from "../core/film.js";
 import { pose as basePose, tuftOf as baseTuftOf } from "./dance.js";
 
 const ROWS = 7, SPACING = 15, DOT = 4.4;
@@ -137,6 +138,7 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
   let lens = null, links = null, linkK = 1, crossLinks = null, crossK = 1;
   let dissectIds = new Set(), dissectShared = new Set();
   const wedge = { id: null, g: null, a0: 0, a1: 0 };
+  let morphK = 1; // progress of a layout switch's synced morph (1 when none is running)
   let tween = null, vel = null, lit = null, focusId = "root", featured = [], playing = null, bloom0 = performance.now(), raf = 0, last = performance.now();
   const pal = () => (theme === "dark"
     ? { bg: "#0d1112", ink: "#ece8df", mute: "#8f8a80", dim: "#39403f", line: "#2a3033", panel: "rgba(16,21,22,.88)", gold: "#d7b986" }
@@ -191,7 +193,13 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
     if (!["radial", "tree", "wall"].includes(mode) || mode === layoutMode) return;
     layoutMode = mode;
     if (org) setTracks(lastItems, org);
-    if (refit) fitAll(700);
+    if (!refit) return;
+    fitAll(700);
+    if (!org || !tween) return;
+    // One motion: nodes ride the camera tween's progress instead of their own faster ease, and the zoom moves
+    // harmonically, so the layout's on-screen extent stays put and no frame shows the new extent at the old zoom.
+    for (const n of g.byId.values()) { n.mx = n.dx; n.my = n.dy; }
+    tween.morph = true;
   }
   function applyLit() {
     const on = lit ? new Set() : null;
@@ -308,7 +316,7 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
     vel = null;
     if (reduced) ms = 1;
     const from = { ...cam }, dist = Math.hypot(to.x - from.x, to.y - from.y) * Math.min(from.s, to.s);
-    tween = { t0: performance.now(), ms, from, to, dip: clamp(dist / 900, 0, 1) * 0.28 };
+    tween = { t0: null, ms, from, to, dip: clamp(dist / 900, 0, 1) * 0.28 }; // t0 is set by the first frame, on the rAF clock
     kick();
   }
   function focus(id, ms) {
@@ -479,7 +487,7 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
   }
 
   // --- render -------------------------------------------------------------------------------
-  let lastFit = 0; const tags = [];
+  let lastFit = 0, frames = 0, lastBusy = false, lastLoop = false; const tags = [];
   function kick() { if (!destroyed && !raf) raf = requestAnimationFrame(frame); }
   function redraw() { if (destroyed) return; gen++; kick(); }
   function destroy() {
@@ -494,12 +502,18 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
     fly?.remove(); glc?.remove();
   }
   function frame(now) {
-    raf = 0;
+    raf = 0; frames++;
     const dt = clamp(now - last, 0, 64); last = now; // rAF timestamps can predate performance.now() at kick time
     let busy = false;
+    morphK = 1;
     if (tween) {
+      tween.t0 ??= now;
       const k = clamp((now - tween.t0) / tween.ms, 0, 1), e = easeIO(k), { from, to, dip } = tween;
-      cam.s = Math.exp(Math.log(from.s) + (Math.log(to.s) - Math.log(from.s)) * e) * (1 - dip * Math.sin(Math.PI * e)); // arc: pull out mid-flight
+      if (tween.morph) { // layout switch: 1/s is linear in e, like the node positions, so extent × zoom is constant
+        cam.s = layoutMorphScale(from.s, to.s, e);
+        for (const n of g.byId.values()) if (n.mx !== undefined) { n.dx = n.mx + (n.x - n.mx) * e; n.dy = n.my + (n.y - n.my) * e; if (k >= 1) n.mx = n.my = undefined; }
+        morphK = e;
+      } else cam.s = Math.exp(Math.log(from.s) + (Math.log(to.s) - Math.log(from.s)) * e) * (1 - dip * Math.sin(Math.PI * e)); // arc: pull out mid-flight
       cam.x = from.x + (to.x - from.x) * e; cam.y = from.y + (to.y - from.y) * e;
       if (k >= 1) tween = null; busy = true; onCamera?.();
     } else if (vel) {
@@ -514,7 +528,8 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
     for (const n of g.byId.values()) {
       const t = n.target ?? 1;
       if (Math.abs((n.al ?? 0) - t) > 0.004) { n.al = (n.al ?? 0) + (t - (n.al ?? 0)) * kA; busy = true; } else n.al = t;
-      if (Math.abs(n.dx - n.x) + Math.abs(n.dy - n.y) > 0.05) { n.dx += (n.x - n.dx) * kP; n.dy += (n.y - n.dy) * kP; busy = true; } else { n.dx = n.x; n.dy = n.y; }
+      if (n.mx !== undefined) busy = true; // riding the layout morph above
+      else if (Math.abs(n.dx - n.x) + Math.abs(n.dy - n.y) > 0.05) { n.dx += (n.x - n.dx) * kP; n.dy += (n.y - n.dy) * kP; busy = true; } else { n.dx = n.x; n.dy = n.y; }
     }
     const bt = reduced ? 1 : (now - bloom0) / 1000;
     if (bt < 1.4) busy = true;
@@ -543,7 +558,11 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
     if (fly && !gp && poses && settled && flyOn && (step = !step)) { kick(); return; } // (the GPU path needs no skipping)
     place(bt);
     draw(now, bt, busy, settled);
-    if (busy || glow || restLive() || (playing && (!playing.paused || playing.loading)) || performance.now() - landT < 460 || hasLiveAnim()) kick();
+    // Film probe: `lastBusy` is real motion (tweens, easing, fades); `lastLoop` is a steady rest loop (dance, glow,
+    // resting activity, a playing item) that redraws forever without ever changing the layout.
+    lastBusy = !settled;
+    lastLoop = !!poses || !!glow || restLive() || !!(playing && (!playing.paused || playing.loading)) || performance.now() - landT < 460 || hasLiveAnim();
+    if (busy || lastLoop) kick();
   }
   const hasLiveAnim = () => {
     if (!animatedItem || !motion || reduced || !leafImage) return false;
@@ -689,7 +708,7 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
     } else if (layoutMode === "tree" && g.bands) {
       ctx.lineWidth = 1 / Math.max(s, 0.3); ctx.strokeStyle = P.line;
       for (const b of g.bands) {
-        ctx.globalAlpha = 0.45 * fo;
+        ctx.globalAlpha = 0.45 * fo * morphK;
         ctx.beginPath(); ctx.moveTo(g.bounds.x0 - 20, b.y); ctx.lineTo(g.bounds.x1 + 20, b.y); ctx.stroke();
       }
     }
@@ -874,7 +893,7 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
       ctx.font = "500 9px 'IBM Plex Mono', monospace"; ctx.textAlign = "left";
       for (const b of g.bands) {
         const by = cy + (b.y - cam.y) * s; if (by < 48 || by > H - 40) continue;
-        ctx.globalAlpha = 0.48 * fo; ctx.fillStyle = P.mute;
+        ctx.globalAlpha = 0.48 * fo * morphK; ctx.fillStyle = P.mute;
         const dy = b.level === 1 ? -34 : -10;
         ctx.fillText(`0${b.level} ${String(LV[b.level - 1] ?? "").toUpperCase()}`, 12, by + dy);
       }
@@ -1176,5 +1195,7 @@ export function createAtlas({ canvas, region, onTap, onSecondaryTap, onHover, on
     inView(id, m = 0) { const p = this.screenOf(id), r = R(); return !!p && p.x >= r.x + m && p.x <= r.x + r.w - m && p.y >= r.y + m && p.y <= r.y + r.h - m; },
     get focusId() { return focusId; }, set focusId(v) { focusId = v; kick(); },
     get hoverId() { return hoverId; },
+    // Film/capture probe: is anything still moving? (`pending` = a frame is queued, `tween` = camera in flight.)
+    get film() { const pending = !!raf && !lastLoop; return { animating: pending || !!tween || lastBusy, pending, loop: lastLoop, tween: !!tween, frames, layoutMode, hoverId }; },
   };
 }

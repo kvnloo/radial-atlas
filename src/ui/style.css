@@ -75,7 +75,7 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 @keyframes pop { 40% { transform: scale(1.35); } }
 .pt { min-width: 0; padding-left: 4px; }
 .pt.in { animation: pt-in .32s var(--ease); }
-@keyframes pt-in { from { opacity: 0; transform: translateY(5px); } }
+@keyframes pt-in { from { opacity: .35; transform: translateY(3px); } } /* a cross-fade from the FLIP floor (.35), never from blank: the title is the anchor the eye lands on when a node opens */
 .player, .views { transition: --c .45s var(--ease); }
 .pt.sw-l { animation: sw-l .32s var(--ease); } .pt.sw-r { animation: sw-r .32s var(--ease); }
 @keyframes sw-l { 0% { transform: translateX(0); opacity: 1; } 45% { transform: translateX(-28px); opacity: 0; } 55% { transform: translateX(28px); opacity: 0; } 100% { transform: none; opacity: 1; } }
@@ -1060,3 +1060,6 @@ html[data-theme="light"] .sortmenu.cmd .sm-clr { color: #8c6420; }
 html[data-theme="light"] .sortmenu.cmd .sm-seg { background: rgba(27, 26, 23, .05); }
 html[data-theme="light"] .sortmenu.cmd .sm-back { background: rgba(27, 26, 23, .06); }
 html[data-theme="light"] .sortmenu.cmd .sm-reset { color: #b53528; }
+/* ?film=1 (capture runs): looping decorations hold still so every frame is final once __atlasWaitSettled() resolves. */
+html.film .brand .dot, html.film .eq i, html.film .live i, html.film .live-big i, html.film .pcta i, html.film .party i,
+html.film .motion[aria-pressed="true"] svg, html.film .ai[data-state="loading"], html.film .web.busy { animation-play-state: paused; }
